@@ -1,6 +1,6 @@
 # stellarsage-backend
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) ![Network: Stellar testnet](https://img.shields.io/badge/network-Stellar%20testnet-7d00ff) ![Status: v0.1 testnet](https://img.shields.io/badge/status-v0.1%20testnet-orange) [![Issues](https://img.shields.io/github/issues/StellarSage-xyz/stellarsage-backend)](https://github.com/StellarSage-xyz/stellarsage-backend/issues)
+[![CI](https://github.com/StellarSage-xyz/stellarsage-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/StellarSage-xyz/stellarsage-backend/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) ![Network: Stellar testnet](https://img.shields.io/badge/network-Stellar%20testnet-7d00ff) ![Status: v0.1 testnet](https://img.shields.io/badge/status-v0.1%20testnet-orange) [![Issues](https://img.shields.io/github/issues/StellarSage-xyz/stellarsage-backend)](https://github.com/StellarSage-xyz/stellarsage-backend/issues)
 
 > The StellarSage oracle service: it takes payment over HTTP 402, sends each paid question to live human workers, reconciles their answers, and settles on-chain: pay the matching workers or refund the payer.
 
