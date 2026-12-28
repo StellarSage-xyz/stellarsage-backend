@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: [22, 24]
+        node: ['22.13.0', 24]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -22,5 +22,7 @@ jobs:
       - name: Syntax check
         run: for f in src/*.js; do node --check "$f"; done
       - run: npm test
+      - name: Shell syntax
+        run: bash -n scripts/bundle.sh
       - name: Dependency audit (production, high+)
         run: npm audit --omit=dev --audit-level=high
