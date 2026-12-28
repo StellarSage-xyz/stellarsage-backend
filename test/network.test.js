@@ -10,7 +10,7 @@ function setup(over = {}) {
   const server = fakeRpc(config);
   let offset = 0;
   const now = () => Date.now() + offset;
-  const chain = createChain(config, { server, pollMs: 1, now });
+  const chain = createChain(config, { server, pollMs: 1, readTimeoutMs: 30, retryDelayMs: 1, now });
   return { ...makeService({ config, chain, now }), server, advance: (ms) => { offset += ms; } };
 }
 const payer = newKey();
@@ -104,6 +104,54 @@ test('sending: a lost reply to sendTransaction is not a failure if the transacti
   const { chain, server } = setup();
   server.sendTransaction = async () => { throw new Error('socket hang up'); };
   assert.match(await chain.refund(payer.publicKey(), 1), /^[0-9a-f]{64}$/);
+});
+
+test('reads: timeouts and transport errors are tried three times in all', async () => {
+  for (const broken of [() => new Promise(() => {}), async () => { throw new Error('socket hang up'); }]) {
+    const { chain, server } = setup();
+    // One method per case, each failing twice before it works.
+    const flaky = (method) => {
+      const real = server[method];
+      const seen = { calls: 0 };
+      server[method] = (...args) => { seen.calls += 1; return seen.calls <= 2 ? broken() : real(...args); };
+      return seen;
+    };
+    const seen = ['getAccount', 'prepareTransaction', 'getTransaction', 'getLedgerEntries', 'simulateTransaction'].map(flaky);
+    server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 900 };
+    await chain.refund(payer.publicKey(), 1);
+    await chain.usdcStatus(worker.publicKey());
+    await chain.getQuestion(payer.publicKey(), 1);
+    assert.deepEqual(seen.map((x) => x.calls), [3, 3, 3, 3, 3]);
+    assert.equal(server.sent.length, 1);
+
+    let calls = 0;
+    server.getLedgerEntries = () => { calls += 1; return broken(); };
+    await assert.rejects(chain.usdcStatus(worker.publicKey()));
+    assert.equal(calls, 3);
+  }
+});
+
+test('reads: a clear answer is not asked for again', async () => {
+  const { chain, server } = setup();
+  let calls = 0;
+  server.prepareTransaction = async () => { calls += 1; throw new Error('HostError: Error(Contract, #6)'); };
+  await assert.rejects(chain.refund(payer.publicKey(), 1), /#6/);
+  assert.equal(calls, 1);
+  server.getLedgerEntries = async () => { calls += 1; throw { code: -32602, message: 'invalid params' }; };
+  await assert.rejects(chain.usdcStatus(worker.publicKey()));
+  assert.equal(calls, 2);
+});
+
+test('sendTransaction is never repeated, whatever happens to its reply', async () => {
+  const { chain, server } = setup();
+  let sends = 0;
+  server.sendTransaction = async () => { sends += 1; throw new Error('socket hang up'); };
+  await chain.refund(payer.publicKey(), 1); // landed anyway
+  assert.equal(sends, 1);
+  server.txStatus = 'NOT_FOUND';
+  server.closeTime = () => Math.floor(Date.now() / 1000) + 61;
+  await assert.rejects(chain.refund(payer.publicKey(), 2), { code: 'EXPIRED' });
+  assert.equal(sends, 2);
 });
 
 // --- Onboarding ---

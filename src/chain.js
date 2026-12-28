@@ -10,7 +10,9 @@ const vecOfAddresses = (addrs) => xdr.ScVal.scvVec(addrs.map(addressArg));
 
 const SETTLEMENT_FEE = '10000'; // inclusion fee bid in stroops: 0.001 XLM, to get through a busy ledger
 const SETTLEMENT_TIMEOUT_S = 60;
-const RPC_TIMEOUT_MS = 15_000;
+const SEND_TIMEOUT_MS = 15_000;
+const READ_TIMEOUT_MS = 6_000;
+const READ_ATTEMPTS = 3;
 const TRUSTLINE_AUTHORIZED = 1;
 const QUESTION_NOT_FOUND = /Error\(Contract, #5\)/;
 
@@ -30,9 +32,21 @@ function withTimeout(promise, ms, what) {
 }
 
 // The only module that talks to the network. `server` is an rpc.Server, replaced by a fake in tests.
-export function createChain(config, { server, pollMs = 1500, now = Date.now } = {}) {
+export function createChain(config, { server, pollMs = 1500, readTimeoutMs = READ_TIMEOUT_MS, retryDelayMs = 250, now = Date.now } = {}) {
   server ??= new rpc.Server(config.rpcUrl, { allowHttp: config.rpcUrl.startsWith('http://') });
-  const call = (method, ...args) => withTimeout(Promise.resolve(server[method](...args)), RPC_TIMEOUT_MS, method);
+
+  // For calls that change nothing. Retries timeouts and transport errors, not answers: JSON-RPC
+  // errors arrive as plain objects, and a contract that refuses says HostError.
+  async function read(method, ...args) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await withTimeout(server[method](...args), readTimeoutMs, method);
+      } catch (e) {
+        if (attempt >= READ_ATTEMPTS || !(e instanceof Error) || e.message.includes('HostError')) throw e;
+        await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+      }
+    }
+  }
   const usdc = new Asset(config.usdcCode, config.usdcIssuer);
 
   const queues = new Map();
@@ -46,7 +60,7 @@ export function createChain(config, { server, pollMs = 1500, now = Date.now } = 
     const deadline = now() + waitMs;
     for (;;) {
       try {
-        const r = await call('getTransaction', hash);
+        const r = await read('getTransaction', hash);
         if (r.status === 'SUCCESS' || r.status === 'FAILED') return r.status;
         // Judged by ledger time, not our clock: a later ledger cannot include it any more.
         if (Number(r.latestLedgerCloseTime) > maxTime) return 'EXPIRED';
@@ -61,7 +75,8 @@ export function createChain(config, { server, pollMs = 1500, now = Date.now } = 
     const hash = Buffer.from(tx.hash()).toString('hex');
     let sent;
     try {
-      sent = await call('sendTransaction', tx);
+      // Once only: after a lost reply the transaction may already be on its way.
+      sent = await withTimeout(server.sendTransaction(tx), SEND_TIMEOUT_MS, 'sendTransaction');
     } catch { /* may or may not have arrived: find out below */ }
     if (sent?.status === 'ERROR') {
       const code = sent.errorResult?.result?.type ?? null;
@@ -82,17 +97,17 @@ export function createChain(config, { server, pollMs = 1500, now = Date.now } = 
       .addOperation(new Contract(config.contractId).call(method, ...args))
       .setTimeout(30)
       .build();
-    return call('simulateTransaction', tx);
+    return read('simulateTransaction', tx);
   }
 
   // Admin call on the escrow contract. `onSigned` runs before the transaction can reach the network.
   const invokeAsAdmin = (method, args, onSigned) => queueFor(config.platform.publicKey()).run(async () => {
-    const account = await call('getAccount', config.platform.publicKey());
+    const account = await read('getAccount', config.platform.publicKey());
     const built = new TransactionBuilder(account, { fee: SETTLEMENT_FEE, networkPassphrase: config.networkPassphrase })
       .addOperation(new Contract(config.contractId).call(method, ...args))
       .setTimeout(SETTLEMENT_TIMEOUT_S)
       .build();
-    const tx = await call('prepareTransaction', built);
+    const tx = await read('prepareTransaction', built);
     tx.sign(config.platform);
     const maxTime = Number(tx.timeBounds.maxTime);
     onSigned?.({ hash: Buffer.from(tx.hash()).toString('hex'), maxTime });
@@ -126,7 +141,7 @@ export function createChain(config, { server, pollMs = 1500, now = Date.now } = 
     // {exists, trustline, payable}. Payable: authorized, with room to receive a full payout. Throws when RPC is down.
     async usdcStatus(address) {
       const accountId = Keypair.fromPublicKey(address).xdrAccountId();
-      const { entries } = await call('getLedgerEntries',
+      const { entries } = await read('getLedgerEntries',
         xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId })),
         xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId, asset: usdc.toTrustLineXdrObject() })));
       const line = entries.find((e) => e.val.type === 'trustline')?.val.value;
@@ -139,10 +154,10 @@ export function createChain(config, { server, pollMs = 1500, now = Date.now } = 
       };
     },
 
-    accountFor: (address) => call('getAccount', address),
+    accountFor: (address) => read('getAccount', address),
     // True if this signed Soroban transaction would succeed right now.
     async wouldSucceed(tx) {
-      return !rpc.Api.isSimulationError(await call('simulateTransaction', tx));
+      return !rpc.Api.isSimulationError(await read('simulateTransaction', tx));
     },
     sendAndConfirm,
     runFor: (address, job) => queueFor(address).run(job),
