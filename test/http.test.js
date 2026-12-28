@@ -315,6 +315,7 @@ test('static app: clean URLs, security headers, JSON 404', async (t) => {
   const directive = (name) => csp.split('; ').find((d) => d.startsWith(name));
   assert.equal(directive('script-src'), "script-src 'self'");
   for (const src of [s.config.horizonUrl, s.config.rpcUrl, 'wss://*.walletconnect.org', 'wss://relay.example']) assert.ok(directive('connect-src').includes(src));
+  assert.ok(directive('frame-src').includes('https://hot-labs.org') && directive('connect-src').includes('https://h4n.app'));
   assert.equal(ask.headers.get('x-powered-by'), null);
   const missing = await s.get('/nope');
   assert.deepEqual([missing.status, missing.body.code], [404, 'not_found']);
