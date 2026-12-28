@@ -1,0 +1,151 @@
+import {
+  Account, Address, Asset, BASE_FEE, Contract, Keypair, TransactionBuilder, nativeToScVal, rpc, scValToNative, xdr,
+} from '@stellar/stellar-sdk';
+import { createQueue } from './queue.js';
+
+export const u64Arg = (v) => nativeToScVal(BigInt(v), { type: 'u64' });
+export const i128Arg = (v) => nativeToScVal(BigInt(v), { type: 'i128' });
+export const addressArg = (a) => new Address(a).toScVal();
+const vecOfAddresses = (addrs) => xdr.ScVal.scvVec(addrs.map(addressArg));
+
+const SETTLEMENT_FEE = '10000'; // inclusion fee bid in stroops: 0.001 XLM, to get through a busy ledger
+const SETTLEMENT_TIMEOUT_S = 60;
+const RPC_TIMEOUT_MS = 15_000;
+const TRUSTLINE_AUTHORIZED = 1;
+const QUESTION_NOT_FOUND = /Error\(Contract, #5\)/;
+
+// `sent` is false only when the network certainly never accepted the transaction.
+export class TxError extends Error {
+  constructor(message, { sent, code = null }) {
+    super(message);
+    this.sent = sent;
+    this.code = code; // Stellar result code, for example txBadSeq
+  }
+}
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+// The only module that talks to the network. `server` is an rpc.Server, replaced by a fake in tests.
+export function createChain(config, { server, pollMs = 1500, now = Date.now } = {}) {
+  server ??= new rpc.Server(config.rpcUrl, { allowHttp: config.rpcUrl.startsWith('http://') });
+  const call = (method, ...args) => withTimeout(Promise.resolve(server[method](...args)), RPC_TIMEOUT_MS, method);
+  const usdc = new Asset(config.usdcCode, config.usdcIssuer);
+
+  const queues = new Map();
+  const queueFor = (address) => {
+    if (!queues.has(address)) queues.set(address, createQueue());
+    return queues.get(address);
+  };
+
+  // SUCCESS | FAILED | EXPIRED (can never be applied) | UNKNOWN (could still be applied, or RPC is down).
+  async function outcome(hash, maxTime, { waitMs = 0 } = {}) {
+    const deadline = now() + waitMs;
+    for (;;) {
+      try {
+        const r = await call('getTransaction', hash);
+        if (r.status === 'SUCCESS' || r.status === 'FAILED') return r.status;
+        // Judged by ledger time, not our clock: a later ledger cannot include it any more.
+        if (Number(r.latestLedgerCloseTime) > maxTime) return 'EXPIRED';
+      } catch { /* RPC hiccup: ask again until the deadline */ }
+      if (now() >= deadline) return 'UNKNOWN';
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  // Sends a signed transaction and waits until its fate is known.
+  async function sendAndConfirm(tx, maxTime) {
+    const hash = Buffer.from(tx.hash()).toString('hex');
+    let sent;
+    try {
+      sent = await call('sendTransaction', tx);
+    } catch { /* may or may not have arrived: find out below */ }
+    if (sent?.status === 'ERROR') {
+      const code = sent.errorResult?.result?.type ?? null;
+      throw new TxError(`network rejected transaction ${hash} (${code ?? 'no code'})`, { sent: false, code });
+    }
+    if (sent?.status === 'TRY_AGAIN_LATER') {
+      throw new TxError(`network is busy, transaction ${hash} not accepted`, { sent: false, code: 'tryAgainLater' });
+    }
+    const waitMs = Math.max(0, maxTime * 1000 - now()) + 30_000;
+    const status = await outcome(hash, maxTime, { waitMs });
+    if (status === 'SUCCESS') return hash;
+    throw new TxError(`transaction ${hash} ${status.toLowerCase()}`, { sent: status !== 'EXPIRED', code: status });
+  }
+
+  async function simulateRead(method, args) {
+    // Reads need no real sequence number, so no account lookup.
+    const tx = new TransactionBuilder(new Account(config.platform.publicKey(), '0'), { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
+      .addOperation(new Contract(config.contractId).call(method, ...args))
+      .setTimeout(30)
+      .build();
+    return call('simulateTransaction', tx);
+  }
+
+  // Admin call on the escrow contract. `onSigned` runs before the transaction can reach the network.
+  const invokeAsAdmin = (method, args, onSigned) => queueFor(config.platform.publicKey()).run(async () => {
+    const account = await call('getAccount', config.platform.publicKey());
+    const built = new TransactionBuilder(account, { fee: SETTLEMENT_FEE, networkPassphrase: config.networkPassphrase })
+      .addOperation(new Contract(config.contractId).call(method, ...args))
+      .setTimeout(SETTLEMENT_TIMEOUT_S)
+      .build();
+    const tx = await call('prepareTransaction', built);
+    tx.sign(config.platform);
+    const maxTime = Number(tx.timeBounds.maxTime);
+    onSigned?.({ hash: Buffer.from(tx.hash()).toString('hex'), maxTime });
+    return sendAndConfirm(tx, maxTime);
+  });
+
+  return {
+    // null when there is no such question. Throws when the answer is not known.
+    async getQuestion(payer, questionId) {
+      const sim = await simulateRead('get_question', [addressArg(payer), u64Arg(questionId)]);
+      if (rpc.Api.isSimulationError(sim)) {
+        if (QUESTION_NOT_FOUND.test(sim.error)) return null;
+        throw new Error('get_question simulation failed');
+      }
+      const q = scValToNative(sim.result.retval);
+      return {
+        payer: q.payer,
+        amount: BigInt(q.amount),
+        status: Array.isArray(q.status) ? q.status[0] : q.status,
+        ageLedgers: Number(sim.latestLedger) - Number(q.created_at),
+      };
+    },
+
+    resolve: (payer, questionId, workers, onSigned) =>
+      invokeAsAdmin('resolve', [addressArg(payer), u64Arg(questionId), vecOfAddresses(workers)], onSigned),
+    refund: (payer, questionId, onSigned) =>
+      invokeAsAdmin('refund', [addressArg(payer), u64Arg(questionId)], onSigned),
+
+    outcome,
+
+    // {exists, trustline, payable}. Payable: authorized, with room to receive a full payout. Throws when RPC is down.
+    async usdcStatus(address) {
+      const accountId = Keypair.fromPublicKey(address).xdrAccountId();
+      const { entries } = await call('getLedgerEntries',
+        xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId })),
+        xdr.LedgerKey.trustline(new xdr.LedgerKeyTrustLine({ accountId, asset: usdc.toTrustLineXdrObject() })));
+      const line = entries.find((e) => e.val.type === 'trustline')?.val.value;
+      const buying = line?.ext?.type === 'v1' ? BigInt(line.ext.value.liabilities.buying) : 0n;
+      return {
+        exists: entries.some((e) => e.val.type === 'account'),
+        trustline: Boolean(line),
+        payable: Boolean(line) && (line.flags & TRUSTLINE_AUTHORIZED) !== 0
+          && BigInt(line.limit) - BigInt(line.balance) - buying >= config.priceStroops,
+      };
+    },
+
+    accountFor: (address) => call('getAccount', address),
+    // True if this signed Soroban transaction would succeed right now.
+    async wouldSucceed(tx) {
+      return !rpc.Api.isSimulationError(await call('simulateTransaction', tx));
+    },
+    sendAndConfirm,
+    runFor: (address, job) => queueFor(address).run(job),
+    idle: () => Promise.all([...queues.values()].map((q) => q.idle())),
+  };
+}

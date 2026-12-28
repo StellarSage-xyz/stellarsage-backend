@@ -1,6 +1,6 @@
 {
   "name": "stellarsage-backend",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -17,5 +17,8 @@
   },
   "overrides": {
     "axios": "^1.23.0"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }
