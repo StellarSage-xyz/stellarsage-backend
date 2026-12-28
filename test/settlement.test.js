@@ -307,6 +307,33 @@ for (const [method, answers] of [['refund', []], ['resolve', ['x', 'x', 'x']]]) 
   });
 }
 
+test('settled on-chain, but our transaction is not visible yet: wait, then record it', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock });
+  s.chain.script = ['lost'];
+  const outcome = s.chain.outcome;
+  s.chain.outcome = async () => 'UNKNOWN';
+  const q = await s.run([]);
+  assert.equal(q.status, 'settlement_failed');
+  s.chain.outcome = outcome;
+  clock += HOUR;
+  await s.oracle.sweep();
+  assert.equal(s.oracle.get(q.id).result.refundTx, 'refund-1');
+  assert.deepEqual(s.chain.settlements(), ['refund']);
+});
+
+test('settled on-chain, and our transaction is too old to look up: recorded without a hash', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock });
+  s.chain.script = ['lost'];
+  s.chain.outcome = async () => 'UNKNOWN';
+  const q = await s.run([]);
+  clock += HOUR;
+  await s.oracle.sweep();
+  const { status, result } = s.oracle.get(q.id);
+  assert.deepEqual([status, result.refundTx, result.reason], ['refunded', null, 'no worker answered in time']);
+});
+
 test('pending cap', () => {
   const s = service({ config: testConfig({ maxPendingQuestions: 2 }) });
   s.issue(); s.issue();

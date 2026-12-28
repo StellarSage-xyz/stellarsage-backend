@@ -64,7 +64,8 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
 
   // Starts work on a paid question at most once. Returns {done} for the caller that started it.
   async function start(id) {
-    await busy.get(id);
+    if (store.getQuestion(id).status === 'in_progress') return {};
+    await busy.get(id); // the sweeper is looking at it right now
     const row = store.getQuestion(id);
     if (row.status === 'expired') await recover(id); // a payment that arrived too late is refunded right away
     if (row.status !== 'awaiting_payment') return {};
