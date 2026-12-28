@@ -180,6 +180,23 @@ test('double submit: concurrent claims dispatch once and settle once', async () 
   assert.deepEqual(s.chain.settlements(), ['refund']);
 });
 
+test('claim and sweeper at the same moment: the question has one owner', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock });
+  const id = s.issue();
+  s.chain.pay(payer, id);
+  clock += s.config.pendingTtlMs + 1;
+  const read = s.chain.getQuestion;
+  s.chain.getQuestion = async (...args) => { const q = await read(...args); await sleep(20); return q; };
+  const claim = s.oracle.start(id);
+  await sleep(5);
+  const sweep = s.oracle.sweep();
+  assert.equal((await claim).done, undefined);
+  await sweep;
+  assert.equal(s.oracle.get(id).status, 'refunded');
+  assert.deepEqual(s.chain.settlements(), ['refund']);
+});
+
 test('the sweeper leaves questions alone while they are being answered', async () => {
   const s = service();
   const id = s.issue();
