@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS used_challenges (
   hash TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sponsored_fees (
+  id INTEGER PRIMARY KEY,
+  question_id TEXT NOT NULL,
+  payer TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS onboardings (
   id INTEGER PRIMARY KEY,
   address TEXT NOT NULL,
@@ -98,8 +104,9 @@ export function openStore(dataDir) {
         .run(q.id, q.payer, q.question, q.options ? JSON.stringify(q.options) : null, q.tokenHash, q.createdAt, q.expiresAt, q.expiresAt).changes === 1;
     },
     getQuestion: (id) => questionRow(sql('SELECT * FROM questions WHERE id = ?').get(id)),
-    countOpen: () => sql("SELECT COUNT(*) AS n FROM questions WHERE status IN ('awaiting_payment', 'in_progress')").get().n,
-    questionsByPayer: (payer, limit) => sql('SELECT * FROM questions WHERE payer = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(payer, limit).map(questionRow),
+    countUnpaid: () => sql("SELECT COUNT(*) AS n FROM questions WHERE status = 'awaiting_payment'").get().n,
+    // Only questions whose payment was seen on-chain: anyone can create an unpaid one for any address.
+    questionsByPayer: (payer, limit) => sql('SELECT * FROM questions WHERE payer = ? AND amount IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT ?').all(payer, limit).map(questionRow),
 
     // Atomic state change; false if the question was not in one of the `from` states.
     transition(id, from, to) {
@@ -110,12 +117,12 @@ export function openStore(dataDir) {
     scheduleCheck: (id, at) => sql('UPDATE questions SET next_check_at = ?, checks = checks + 1 WHERE id = ?').run(at, id),
 
     // Work for the sweeper, money at risk first.
-    dueForSweep(now, graceMs, limit) {
+    dueForSweep(now, graceMs, limit, busy = []) {
       return sql(`SELECT id FROM questions
-        WHERE status = 'in_progress'
-           OR (next_check_at <= ? AND (status IN ('settlement_failed', 'awaiting_payment') OR (status = 'expired' AND expires_at > ?)))
+        WHERE id NOT IN (SELECT value FROM json_each(?)) AND (status = 'in_progress'
+           OR (next_check_at <= ? AND (status IN ('settlement_failed', 'awaiting_payment') OR (status = 'expired' AND expires_at > ?))))
         ORDER BY CASE status WHEN 'expired' THEN 2 WHEN 'awaiting_payment' THEN 1 ELSE 0 END, next_check_at LIMIT ?`)
-        .all(now, now - graceMs, limit).map((r) => r.id);
+        .all(JSON.stringify(busy), now, now - graceMs, limit).map((r) => r.id);
     },
 
     // Records the final outcome with what each worker gets. False if it was already recorded.
@@ -130,7 +137,7 @@ export function openStore(dataDir) {
       });
     },
 
-    insertSettlementTx: (t) => sql('INSERT INTO settlement_txs (hash, question_id, method, plan, max_time, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    insertSettlementTx: (t) => sql('INSERT INTO settlement_txs (hash, question_id, method, plan, max_time, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (hash) DO NOTHING')
       .run(t.hash, t.questionId, t.method, JSON.stringify(t.plan), t.maxTime, t.createdAt),
     settlementTxs: (questionId) => sql('SELECT * FROM settlement_txs WHERE question_id = ? ORDER BY rowid DESC').all(questionId)
       .map((r) => ({ ...r, plan: JSON.parse(r.plan) })),
@@ -159,12 +166,27 @@ export function openStore(dataDir) {
     onboardingsToday: (now) => sql('SELECT COUNT(*) AS n FROM onboardings WHERE created_at > ?').get(now - DAY).n,
     releaseOnboarding: (id) => sql('DELETE FROM onboardings WHERE id = ?').run(id),
 
-    // Drops what no longer matters. Settled questions are kept.
-    purge(now, graceMs) {
+    // Books one sponsored network fee; null when one of the limits is reached.
+    reserveFee({ questionId, payer, now, perQuestion, perPayer, total }) {
+      return tx(() => {
+        const since = now - DAY;
+        const n = sql(`SELECT COUNT(*) AS total, COALESCE(SUM(payer = ?), 0) AS payer, COALESCE(SUM(question_id = ?), 0) AS question
+          FROM sponsored_fees WHERE created_at > ?`).get(payer, questionId, since);
+        if (n.question >= perQuestion || n.payer >= perPayer || n.total >= total) return null;
+        return sql('INSERT INTO sponsored_fees (question_id, payer, created_at) VALUES (?, ?, ?)').run(questionId, payer, now).lastInsertRowid;
+      });
+    },
+    releaseFee: (id) => sql('DELETE FROM sponsored_fees WHERE id = ?').run(id),
+
+    // Drops what no longer matters. Paid questions are kept.
+    purge(now, graceMs, maxExpired = 10_000) {
       sql('DELETE FROM sessions WHERE expires_at <= ?').run(now);
       sql('DELETE FROM used_challenges WHERE expires_at <= ?').run(now);
       sql('DELETE FROM onboardings WHERE created_at <= ?').run(now - 2 * DAY);
-      sql("DELETE FROM questions WHERE status = 'expired' AND expires_at <= ?").run(now - graceMs - 7 * DAY);
+      sql('DELETE FROM sponsored_fees WHERE created_at <= ?').run(now - 2 * DAY);
+      // Never paid. Cost nothing to create, so they must not pile up: only the newest are kept until the grace period ends.
+      sql("DELETE FROM questions WHERE status = 'expired' AND expires_at <= ?").run(now - graceMs);
+      sql(`DELETE FROM questions WHERE id IN (SELECT id FROM questions WHERE status = 'expired' ORDER BY expires_at DESC LIMIT -1 OFFSET ?)`).run(maxExpired);
     },
   };
 }

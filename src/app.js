@@ -6,7 +6,7 @@ import { ApiError } from './errors.js';
 import { hashToken, sameHash } from './tokens.js';
 import { publicView } from './oracle.js';
 import { normalize } from './reconcile.js';
-import { createRateLimiter } from './rateLimit.js';
+import { clientIp, createRateLimiter, ipKey } from './rateLimit.js';
 import { securityHeaders } from './headers.js';
 
 const MINUTE = 60_000;
@@ -55,6 +55,7 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
     try {
       ready = await sponsor.isReady(address);
     } catch (e) {
+      if (e instanceof ApiError) throw e;
       log.warn('trustline_check_failed', { address, error: e.message });
       throw new ApiError(503, 'network_unavailable', 'could not check the account on the network, try again shortly', { retryAfter: 5 });
     }
@@ -100,7 +101,7 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
       const { question, payer, options } = req.body ?? {};
       if (typeof question !== 'string' || !question.trim() || question.length > 2000) throw badRequest('question must be a non-empty string (max 2000 characters)');
       if (!StrKey.isValidEd25519PublicKey(payer)) throw badRequest('payer must be the Stellar address (G...) that will pay');
-      return res.status(402).json(oracle.issue({ question: question.trim(), payer, options: parseOptions(options) }));
+      return res.status(402).json(oracle.issue({ question: question.trim(), payer, options: parseOptions(options), client: ipKey(clientIp(req, config.trustProxy)) }));
     }
     ownQuestion(id, req, { allowSession: false });
     const { done } = await oracle.start(id);
@@ -119,9 +120,9 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
   // --- Login ---
   const authLimit = limit('auth', 30, MINUTE);
   app.get('/auth/challenge', authLimit, route((req, res) => { res.json(auth.challenge(String(req.query.address ?? ''))); }));
-  app.post('/auth/token', authLimit, route((req, res) => {
+  app.post('/auth/token', authLimit, route(async (req, res) => {
     if (typeof req.body?.transaction !== 'string') throw badRequest('transaction must be the signed challenge (base64 XDR)');
-    res.json(auth.login(req.body.transaction));
+    res.json(await auth.login(req.body.transaction));
   }));
   app.post('/auth/logout', authLimit, route((req, res) => {
     auth.logout(bearer(req));
@@ -139,7 +140,9 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
     if (res.destroyed || req.destroyed) return;
     res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
+    res.on('error', (e) => log.warn('stream_error', { error: e.message }));
     const keepAlive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return clearInterval(keepAlive);
       if (auth.session(token) !== worker) return res.end(); // logged out or expired
       res.write(': keep-alive\n\n');
     }, keepAliveMs);

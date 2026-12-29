@@ -23,7 +23,7 @@ const chain = createChain(config);
 const dispatcher = createDispatcher({ maxStreams: config.maxStreams, onAnswer: store.insertAnswer });
 const reconcile = createReconciler(config, { log });
 const oracle = createOracle({ config, store, chain, dispatcher, reconcile, log });
-const auth = createAuth({ config, store, log });
+const auth = createAuth({ config, store, chain, log });
 const sponsor = createSponsor({ config, store, chain, oracle, log });
 const app = createApp({ config, store, oracle, auth, sponsor, dispatcher, log });
 

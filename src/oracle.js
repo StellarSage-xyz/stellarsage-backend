@@ -32,9 +32,21 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
     return p;
   }
 
-  function issue({ question, options, payer }) {
+  // Unpaid questions per client, in memory only: client addresses are never stored.
+  const unpaidBy = new Map(); // client -> question ids
+  function unpaidOf(client) {
+    const ids = (unpaidBy.get(client) ?? []).filter((id) => store.getQuestion(id)?.status === 'awaiting_payment');
+    if (ids.length) unpaidBy.set(client, ids); else unpaidBy.delete(client);
+    return ids;
+  }
+
+  function issue({ question, options, payer, client = null }) {
     if (stopping) throw new ApiError(503, 'busy', 'the service is restarting, try again shortly', { retryAfter: 30 });
-    if (store.countOpen() >= config.maxPendingQuestions) {
+    const mine = client === null ? [] : unpaidOf(client);
+    if (mine.length >= config.maxUnpaidPerClient) {
+      throw new ApiError(429, 'too_many_unpaid', 'you have too many unpaid questions: pay for one or wait for them to expire', { retryAfter: 60 });
+    }
+    if (store.countUnpaid() >= config.maxPendingQuestions) {
       throw new ApiError(503, 'busy', 'too many open questions, try again shortly', { retryAfter: 60 });
     }
     const accessToken = newToken();
@@ -42,6 +54,7 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
     const expiresAt = createdAt + config.pendingTtlMs;
     let id;
     do { id = randomU64(); } while (!store.insertQuestion({ id, payer, question, options, tokenHash: hashToken(accessToken), createdAt, expiresAt }));
+    if (client !== null) unpaidBy.set(client, [...mine, id]);
     log.info('question_issued', { questionId: id, payer });
     return {
       questionId: id,
@@ -174,6 +187,8 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
   async function refund(row, plan) {
     try {
       for (let i = 0; i < 2; i += 1) {
+        // A moment for a busy network, and so that the second transaction is not a copy of the first.
+        if (i) await new Promise((r) => { setTimeout(r, config.settlementRetryMs); });
         if (await attempt(row, 'refund', plan) === 'settled') return;
       }
       markFailed(row.id, new Error('both refund attempts failed'));
@@ -277,8 +292,9 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
   function sweep() {
     sweeping ??= (async () => {
       try {
-        store.purge(now(), config.latePaymentGraceMs);
-        const ids = store.dueForSweep(now(), config.latePaymentGraceMs, 200).filter((id) => !busy.has(id));
+        store.purge(now(), config.latePaymentGraceMs, config.maxExpiredQuestions);
+        for (const client of [...unpaidBy.keys()]) unpaidOf(client);
+        const ids = store.dueForSweep(now(), config.latePaymentGraceMs, 200, [...busy.keys()]);
         const next = async () => { while (ids.length && !stopping) await recover(ids.shift()); };
         await Promise.all([next(), next(), next(), next()]);
       } catch (e) {

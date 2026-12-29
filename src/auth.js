@@ -5,9 +5,9 @@ import { newToken, hashToken } from './tokens.js';
 
 const CHALLENGE_TTL_S = 300;
 
-// SEP-10 login. The signature must come from the account's own key, so it also works for
-// accounts that do not exist on the network yet.
-export function createAuth({ config, store, log, now = Date.now }) {
+// SEP-10 login. An existing account must sign with enough weight for its medium threshold, so a key
+// its owner has disabled is refused. An account that does not exist yet signs with its own key.
+export function createAuth({ config, store, chain, log, now = Date.now }) {
   // A separate key, derived so it survives restarts: the platform key signs only its own transactions.
   const seed = crypto.createHmac('sha256', config.platform.secret()).update('stellarsage web auth v1').digest();
   const server = Keypair.fromRawEd25519Seed(seed);
@@ -20,18 +20,30 @@ export function createAuth({ config, store, log, now = Date.now }) {
       return { transaction, networkPassphrase: config.networkPassphrase };
     },
 
-    login(signedXdr) {
+    async login(signedXdr) {
       const denied = () => new ApiError(401, 'invalid_challenge', 'the login challenge is invalid, expired or already used');
       let tx;
       let address;
       try {
         ({ tx, clientAccountID: address } = WebAuth.readChallengeTx(signedXdr, server.publicKey(), config.networkPassphrase, domain, domain));
-        WebAuth.verifyChallengeTxSigners(signedXdr, server.publicKey(), config.networkPassphrase, [address], domain, domain);
       } catch {
         throw denied();
       }
       const expires = Number(tx.timeBounds.maxTime) * 1000; // the SDK allows five extra minutes, we do not
       if (now() >= expires) throw denied();
+      let account;
+      try {
+        account = await chain.accountSigners(address);
+      } catch (e) {
+        log.warn('login_check_failed', { address, error: e.message });
+        throw new ApiError(503, 'network_unavailable', 'could not check the account on the network, try again shortly', { retryAfter: 5 });
+      }
+      const { signers, threshold } = account ?? { signers: [{ key: address, weight: 1 }], threshold: 1 };
+      try {
+        WebAuth.verifyChallengeTxThreshold(signedXdr, server.publicKey(), config.networkPassphrase, Math.max(1, threshold), signers, domain, domain);
+      } catch {
+        throw denied();
+      }
       if (!store.useChallenge(Buffer.from(tx.hash()).toString('hex'), expires + 10 * 60_000)) throw denied();
 
       const token = newToken();

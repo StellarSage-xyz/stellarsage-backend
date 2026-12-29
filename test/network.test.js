@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Account, Asset, BASE_FEE, Contract, Keypair, Memo, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Account, Asset, BASE_FEE, Contract, Keypair, Memo, Operation, SorobanDataBuilder, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { addressArg, createChain, i128Arg, u64Arg } from '../src/chain.js';
 import { CONTRACT, makeService, newKey, PRICE, signXdr, sleep, testConfig } from './helpers/setup.js';
 import { fakeRpc } from './helpers/rpc.js';
@@ -272,10 +272,11 @@ test('onboarding: the sponsor co-signs nothing but its own transaction', async (
 
 // --- Sponsored payment ---
 
-function payment(config, id, { from = payer, amount = PRICE, contract = CONTRACT, method = 'submit', fee = BASE_FEE, timeout = 60, source = from } = {}) {
+function payment(config, id, { from = payer, amount = PRICE, contract = CONTRACT, method = 'submit', fee = BASE_FEE, timeout = 60, source = from, resources = [1000, 100, 100], resourceFee = 50_000n } = {}) {
   const tx = new TransactionBuilder(new Account(source.publicKey(), '5'), { fee, networkPassphrase: config.networkPassphrase })
     .addOperation(new Contract(contract).call(method, addressArg(from.publicKey()), u64Arg(id), i128Arg(amount)))
     .setTimeout(timeout)
+    .setSorobanData(new SorobanDataBuilder().setResources(...resources).setResourceFee(resourceFee).build())
     .build();
   tx.sign(source);
   return tx.toXDR();
@@ -304,6 +305,9 @@ test('sponsored payment: anything else is refused before it is sent', async () =
   await refused(payment(s.config, id, { contract: 'CA2IFVQOVRHYKB3API5YYAA4OYOUY34WFZ4DZ72KTL7XQ2QIQIJR7PBW' }));
   await refused(payment(s.config, id, { source: worker }));
   await refused(payment(s.config, id, { fee: '2000001' }));
+  await refused(payment(s.config, id, { resourceFee: 1_990_000n })); // with our own fee on top it is over 0.2 XLM
+  await refused(payment(s.config, id, { resources: [500, 100, 100] }), 'payment_would_fail'); // sure to run out on-chain
+  await refused(payment(s.config, id, { resourceFee: 10_000n }), 'payment_would_fail');
   await refused(payment(s.config, id, { timeout: 3600 }));
   await refused('garbage');
   s.server.simError = 'HostError: balance is not sufficient';
@@ -321,4 +325,38 @@ test('sponsored payment: the same question is not paid twice at the same time', 
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
   assert.equal(results[1].reason.code, 'payment_in_progress');
   assert.equal(s.server.sent.length, 1);
+});
+
+test('sponsored payment: the total stays within 0.2 XLM, and tries are limited', async () => {
+  const s = setup({ sponsoredFeesPerPayer: 4 });
+  s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
+  s.server.txStatus = 'FAILED';
+  const pay = (id) => s.sponsor.payFee(payment(s.config, id), payer.publicKey(), id);
+  const [a, b] = [issue(s), issue(s)];
+  for (let i = 0; i < 3; i += 1) await assert.rejects(pay(a), { status: 502 });
+  await assert.rejects(pay(a), { status: 429, code: 'fee_cap' }); // per question
+  await assert.rejects(pay(b), { status: 502 });
+  await assert.rejects(pay(b), { status: 429, code: 'fee_cap' }); // per payer
+  assert.equal(s.server.sent.length, 4);
+  assert.ok(s.server.sent.every((tx) => BigInt(tx.fee) <= 2_000_000n));
+
+  const busy = setup();
+  busy.server.question = s.server.question;
+  busy.server.sendStatus = 'TRY_AGAIN_LATER';
+  const id = issue(busy);
+  for (let i = 0; i < 5; i += 1) await assert.rejects(busy.sponsor.payFee(payment(busy.config, id), payer.publicKey(), id), { status: 502 }); // never sent, never counted
+});
+
+test('accountSigners: own key, other signers and medium threshold as the network has them', async () => {
+  const { chain, server } = setup();
+  const [a, b] = [newKey(), newKey()];
+  assert.equal(await chain.accountSigners(a.publicKey()), null);
+  const entry = (master, medium) => ({
+    thresholds: new xdr.Thresholds(Uint8Array.from([master, 0, medium, 0])),
+    signers: [new xdr.Signer({ key: xdr.SignerKey.signerKeyTypeEd25519(b.rawPublicKey()), weight: 3 })],
+  });
+  server.getLedgerEntries = async () => ({ entries: [{ val: { type: 'account', value: entry(0, 2) } }] });
+  assert.deepEqual(await chain.accountSigners(a.publicKey()), { signers: [{ key: b.publicKey(), weight: 3 }], threshold: 2 });
+  server.getLedgerEntries = async () => ({ entries: [{ val: { type: 'account', value: entry(1, 0) } }] });
+  assert.equal((await chain.accountSigners(a.publicKey())).signers.length, 2);
 });

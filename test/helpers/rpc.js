@@ -1,4 +1,4 @@
-import { Account, Asset, StrKey, nativeToScVal, xdr } from '@stellar/stellar-sdk';
+import { Account, Asset, SorobanDataBuilder, StrKey, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 
 const buying = (n) => xdr.TrustLineEntryExt.v1(new xdr.TrustLineEntryV1({
   liabilities: new xdr.Liabilities({ buying: n, selling: 0n }), ext: xdr.TrustLineEntryV1Ext.v0(),
@@ -32,6 +32,7 @@ export function fakeRpc(config) {
       const q = s.question;
       return {
         latestLedger: 1000,
+        transactionData: new SorobanDataBuilder().setResources(1000, 100, 100).setResourceFee(50_000n),
         result: {
           retval: xdr.ScVal.scvMap([
             ['amount', nativeToScVal(q.amount, { type: 'i128' })],

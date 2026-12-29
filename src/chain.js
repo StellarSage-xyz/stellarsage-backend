@@ -1,5 +1,5 @@
 import {
-  Account, Address, Asset, BASE_FEE, Contract, Keypair, TransactionBuilder, nativeToScVal, rpc, scValToNative, xdr,
+  Account, Address, Asset, BASE_FEE, Contract, Keypair, StrKey, TransactionBuilder, nativeToScVal, rpc, scValToNative, xdr,
 } from '@stellar/stellar-sdk';
 import { createQueue } from './queue.js';
 
@@ -29,6 +29,24 @@ function withTimeout(promise, ms, what) {
   let timer;
   const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms); });
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+export const sorobanDataOf = (tx) => {
+  const ext = tx.toEnvelope().value.tx.ext;
+  return ext.type === 'sorobanData' ? ext.value : null;
+};
+
+// Both sides come from the same simulation a few seconds apart, so a small margin is plenty.
+function enoughResources(declared, needed) {
+  if (!declared) return false;
+  const enough = (have, want) => Number(have) * 10 >= Number(want) * 9;
+  const [d, n] = [declared.resources, needed.resources];
+  const keys = (list) => list.map((k) => k.toXDR('base64'));
+  const write = new Set(keys(d.footprint.readWrite));
+  const read = new Set([...keys(d.footprint.readOnly), ...write]);
+  return enough(d.instructions, n.instructions) && enough(d.writeBytes, n.writeBytes)
+    && enough(d.diskReadBytes, n.diskReadBytes) && enough(declared.resourceFee, needed.resourceFee)
+    && keys(n.footprint.readWrite).every((k) => write.has(k)) && keys(n.footprint.readOnly).every((k) => read.has(k));
 }
 
 // The only module that talks to the network. `server` is an rpc.Server, replaced by a fake in tests.
@@ -154,10 +172,26 @@ export function createChain(config, { server, pollMs = 1500, readTimeoutMs = REA
       };
     },
 
+    // Who can sign for an account: {signers: [{key, weight}], threshold} with the medium threshold, or null if it does not exist.
+    async accountSigners(address) {
+      const accountId = Keypair.fromPublicKey(address).xdrAccountId();
+      const { entries } = await read('getLedgerEntries', xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId })));
+      const account = entries.find((e) => e.val.type === 'account')?.val.value;
+      if (!account) return null;
+      const [master, , medium] = account.thresholds.value;
+      const signers = [{ key: address, weight: master }, ...account.signers
+        .filter((s) => s.key.type === 'signerKeyTypeEd25519')
+        .map((s) => ({ key: StrKey.encodeEd25519PublicKey(s.key.ed25519.value), weight: s.weight }))];
+      return { signers: signers.filter((s) => s.weight > 0), threshold: medium };
+    },
+
     accountFor: (address) => read('getAccount', address),
-    // True if this signed Soroban transaction would succeed right now.
+    // Would this signed Soroban transaction succeed right now, with the resources it declares?
+    // Simulation alone ignores the declared ones, and too few make it fail on-chain, for a fee.
     async wouldSucceed(tx) {
-      return !rpc.Api.isSimulationError(await read('simulateTransaction', tx));
+      const sim = await read('simulateTransaction', tx);
+      if (rpc.Api.isSimulationError(sim)) return false;
+      return enoughResources(sorobanDataOf(tx), sim.transactionData.build());
     },
     sendAndConfirm,
     runFor: (address, job) => queueFor(address).run(job),

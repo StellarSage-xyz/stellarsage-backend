@@ -102,7 +102,12 @@ export function loadConfig(env) {
     corsOrigins,
     cspConnectExtra: str('CSP_CONNECT_EXTRA').split(/[\s,]+/).filter(Boolean),
     onboardDailyCap: num('ONBOARD_DAILY_CAP', 50, { min: 0 }),
-    maxPendingQuestions: num('MAX_PENDING_QUESTIONS', 1_000, { min: 1 }),
+    maxPendingQuestions: num('MAX_PENDING_QUESTIONS', 5_000, { min: 1 }), // unpaid ones only
+    maxUnpaidPerClient: num('MAX_UNPAID_PER_CLIENT', 20, { min: 1 }),
+    maxExpiredQuestions: num('MAX_EXPIRED_QUESTIONS', 10_000, { min: 0 }),
+    sponsoredFeesDailyCap: num('SPONSORED_FEES_DAILY_CAP', 1_000, { min: 0 }),
+    sponsoredFeesPerPayer: num('SPONSORED_FEES_PER_PAYER', 50, { min: 0 }),
+    settlementRetryMs: num('SETTLEMENT_RETRY_MS', 3_000, { min: 0, max: 60_000 }),
     maxStreams: num('MAX_STREAMS', 500, { min: 1 }),
     shutdownTimeoutMs: num('SHUTDOWN_TIMEOUT_MS', 25_000, { min: 0, max: 300_000 }),
     priceStroops: 2_500_000n, // 0.25 USDC at 7 decimals

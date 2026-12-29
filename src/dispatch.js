@@ -4,13 +4,23 @@ const MAX_BUFFERED = 1_000_000; // bytes; a client this far behind is not readin
 
 // Online workers and the questions they can answer right now. In memory on purpose:
 // both end with the process, and the sweeper refunds whatever was being collected.
-export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.now } = {}) {
+export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.now, closeGraceMs = 5_000 } = {}) {
   const workers = new Map(); // address -> stream {write, end, writableLength}
   const open = new Map(); // questionId -> collector
   let stopped = false;
 
+  // Ends a stream, and cuts it off if the client does not let it finish.
+  const close = (stream) => {
+    if (stream.writableEnded || stream.destroyed) return;
+    stream.end();
+    setTimeout(() => { if (!stream.destroyed) stream.destroy?.(); }, closeGraceMs).unref();
+  };
   const send = (stream, event, data) => {
-    if (stream.writableLength > MAX_BUFFERED) return stream.end();
+    if (stream.writableEnded || stream.destroyed) return; // a write after end() is an unhandled error
+    if (stream.writableLength > MAX_BUFFERED) {
+      for (const [address, s] of workers) if (s === stream) workers.delete(address);
+      return close(stream);
+    }
     stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   const questionEvent = (c) => ({
@@ -25,7 +35,7 @@ export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.n
       const older = workers.get(address);
       if (older) {
         send(older, 'replaced', {});
-        older.end();
+        close(older);
       }
       workers.set(address, stream);
       send(stream, 'connected', { worker: address });
@@ -46,13 +56,13 @@ export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.n
       if (stopped) return Promise.reject(new Error('shutting down'));
       return new Promise((resolve, reject) => {
         const c = { id, question, options, payer, quorumSize, deadline: now() + timeoutMs, submissions: [] };
-        const close = () => {
+        const finish = () => {
           clearTimeout(timer);
           open.delete(id);
           for (const [address, stream] of workers) if (address !== payer) send(stream, 'closed', { questionId: id });
         };
-        c.finish = () => { close(); resolve(c.submissions); };
-        c.abort = () => { close(); reject(new Error('shutting down')); };
+        c.finish = () => { finish(); resolve(c.submissions); };
+        c.abort = () => { finish(); reject(new Error('shutting down')); };
         const timer = setTimeout(c.finish, timeoutMs);
         open.set(id, c);
         for (const [address, stream] of workers) if (address !== payer) send(stream, 'question', questionEvent(c));
@@ -74,7 +84,7 @@ export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.n
     stop() {
       stopped = true;
       for (const c of [...open.values()]) c.abort();
-      for (const stream of workers.values()) stream.end();
+      for (const stream of workers.values()) close(stream);
       workers.clear();
     },
   };

@@ -1,10 +1,12 @@
 import { Asset, Contract, Keypair, Operation, StrKey, TransactionBuilder } from '@stellar/stellar-sdk';
 import { ApiError } from './errors.js';
-import { addressArg, i128Arg, u64Arg } from './chain.js';
+import { addressArg, i128Arg, sorobanDataOf, u64Arg } from './chain.js';
 
 const ONBOARD_FEE = '10000'; // stroops per operation
 const ONBOARD_TIMEOUT_S = 300;
-const FEE_BUMP_MAX = 2_000_000n; // 0.2 XLM ceiling per sponsored payment: bounds what one abusive call can cost us
+const FEE_BUMP_MAX = 2_000_000n; // 0.2 XLM: the most one sponsored payment can cost us, resources included
+const FEE_BUMP_BASE = 10_000n; // inclusion fee bid per operation, stroops
+const FEE_TRIES_PER_QUESTION = 3;
 const READY_CACHE_MS = 600_000;
 
 const invalid = (message) => new ApiError(400, 'invalid_transaction', message);
@@ -27,6 +29,7 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
       throw invalid('not a valid transaction');
     }
   };
+  const unusable = () => new ApiError(403, 'trustline_unusable', 'this account\'s USDC trustline is frozen or full: it cannot receive a payout');
   const capReached = () => new ApiError(429, 'onboarding_cap', 'the daily limit of sponsored accounts is reached, try again tomorrow', { retryAfter: 3600 });
 
   // The one transaction shape the sponsor signs. Used both to build it and to check it.
@@ -42,11 +45,14 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
   }
 
   return {
-    // Can this address be paid in USDC? Throws when the network cannot be read.
+    // Can this address be paid in USDC? False without a trustline. Throws when it has one that
+    // cannot take a payout, or when the network cannot be read.
     async isReady(address) {
       if (ready.get(address) > now()) return true;
       ready.delete(address);
-      if (!(await chain.usdcStatus(address)).payable) return false;
+      const status = await chain.usdcStatus(address);
+      if (!status.trustline) return false;
+      if (!status.payable) throw unusable();
       if (ready.size >= 10_000) ready.clear();
       ready.set(address, now() + READY_CACHE_MS);
       return true;
@@ -60,6 +66,7 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
           log.warn('onboarding_build_failed', { address, error: e.message });
           throw unavailable(e);
         });
+      if (status.trustline && !status.payable) throw unusable();
       if (status.trustline) throw new ApiError(409, 'already_onboarded', 'this account already has a USDC trustline');
       return onboardingTx(address, {
         createAccount: !status.exists,
@@ -121,23 +128,34 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
       const expected = Operation.fromXDRObject(new Contract(config.contractId)
         .call('submit', addressArg(payer), u64Arg(questionId), i128Arg(config.priceStroops)));
       if (op.func.toXDR('base64') !== expected.func.toXDR('base64')) throw invalid('transaction is not the expected submit() call');
-      if (BigInt(inner.fee) > FEE_BUMP_MAX) throw invalid('inner fee too high');
+      const resourceFee = BigInt(sorobanDataOf(inner)?.resourceFee ?? 0);
+      const inclusion = BigInt(inner.fee) - resourceFee;
+      const base = inclusion > FEE_BUMP_BASE ? inclusion : FEE_BUMP_BASE;
+      // What the network can charge for the fee bump: two operations' worth of base fee, plus the resources.
+      if (inclusion < 0n || base * 2n + resourceFee > FEE_BUMP_MAX) throw invalid('network fee too high to sponsor');
       const maxTime = Number(inner.timeBounds?.maxTime ?? 0);
       const nowS = Math.floor(now() / 1000);
       if (maxTime <= nowS || maxTime > nowS + 900) throw invalid('transaction must expire within 15 minutes');
 
       if (paying.has(questionId)) throw new ApiError(409, 'payment_in_progress', 'a payment for this question is already being sent');
       paying.add(questionId);
+      let slot = null;
       try {
         // A transaction that fails on-chain still costs us the fee.
         if (!(await chain.wouldSucceed(inner))) throw new ApiError(400, 'payment_would_fail', 'the payment would fail: check the USDC balance');
-        const bump = TransactionBuilder.buildFeeBumpTransaction(config.platform, FEE_BUMP_MAX.toString(), inner, networkPassphrase);
+        const bump = TransactionBuilder.buildFeeBumpTransaction(config.platform, base.toString(), inner, networkPassphrase);
+        if (BigInt(bump.fee) > FEE_BUMP_MAX) throw invalid('network fee too high to sponsor');
+        slot = store.reserveFee({
+          questionId, payer, now: now(), perQuestion: FEE_TRIES_PER_QUESTION, perPayer: config.sponsoredFeesPerPayer, total: config.sponsoredFeesDailyCap,
+        });
+        if (slot === null) throw new ApiError(429, 'fee_cap', 'the limit of sponsored payments is reached: pay the network fee yourself or try again tomorrow', { retryAfter: 3600 });
         bump.sign(config.platform);
         const hash = await chain.sendAndConfirm(bump, maxTime);
         log.info('payment_sponsored', { questionId, payer, tx: hash });
         return hash;
       } catch (e) {
         if (e instanceof ApiError) throw e;
+        if (slot !== null && e.sent === false) store.releaseFee(slot); // never reached the network, cost nothing
         log.warn('payment_failed', { questionId, error: e.message });
         throw new ApiError(502, 'network_error', 'the payment was not confirmed: check the question before you pay again');
       } finally {

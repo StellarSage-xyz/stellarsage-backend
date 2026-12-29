@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Account, Networks, TransactionBuilder, WebAuth } from '@stellar/stellar-sdk';
@@ -104,6 +105,10 @@ test('questions are private: only their token or their payer\'s session opens th
   assert.equal((await s.post('/oracle', { headers: { 'X-Question-Id': q.questionId } })).status, 401);
   assert.equal((await s.claim({ ...q, accessToken: q2.accessToken })).status, 404);
 
+  // Anyone can create unpaid questions for any address, so the history shows paid ones only.
+  assert.deepEqual((await s.get('/me/questions', { token: session })).body.questions, []);
+  s.chain.pay(payer.publicKey(), q.questionId);
+  await s.claim(q);
   const mine = (await s.get('/me/questions', { token: session })).body.questions;
   assert.deepEqual(mine.map((x) => x.questionId), [q.questionId]);
   assert.ok(Date.parse(mine[0].createdAt));
@@ -142,7 +147,7 @@ test('login: a challenge works once', async (t) => {
   assert.equal(s.store.getSession(first.body.token, Date.now()), undefined); // stored hashed
 });
 
-test('login: used challenges and sessions survive a restart', (t) => {
+test('login: used challenges and sessions survive a restart', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stellarsage-test-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const config = testConfig({ dataDir });
@@ -150,33 +155,33 @@ test('login: used challenges and sessions survive a restart', (t) => {
   const a = makeService({ config });
   const signed = signXdr(a.auth.challenge(kp.publicKey()).transaction, kp, config);
   const open = signXdr(a.auth.challenge(kp.publicKey()).transaction, kp, config);
-  const { token } = a.auth.login(signed);
+  const { token } = await a.auth.login(signed);
   a.store.close();
   const b = makeService({ config });
   assert.equal(b.auth.session(token), kp.publicKey());
-  assert.throws(() => b.auth.login(signed), { status: 401 });
-  assert.equal(b.auth.login(open).address, kp.publicKey());
+  await assert.rejects(b.auth.login(signed), { status: 401 });
+  assert.equal((await b.auth.login(open)).address, kp.publicKey());
   b.store.close();
 });
 
-test('login: expired, unsigned, foreign or altered challenges fail', () => {
+test('login: expired, unsigned, foreign or altered challenges fail', async () => {
   let clock = Date.now();
   const s = makeService({ now: () => clock });
   const kp = newKey();
   const challenge = () => s.auth.challenge(kp.publicKey()).transaction;
-  const denied = (xdr, why) => assert.throws(() => s.auth.login(xdr), { status: 401, code: 'invalid_challenge' }, why);
-  denied(challenge(), 'unsigned');
-  denied(signXdr(challenge(), newKey(), s.config), 'signed by another key');
-  denied(signXdr(signXdr(challenge(), kp, s.config), newKey(), s.config), 'extra signature');
-  denied(signXdr(WebAuth.buildChallengeTx(newKey(), kp.publicKey(), 'localhost', 300, s.config.networkPassphrase, 'localhost'), kp, s.config), 'other server');
-  denied(signXdr(WebAuth.buildChallengeTx(s.config.platform, kp.publicKey(), 'localhost', 300, s.config.networkPassphrase, 'localhost'), kp, s.config), 'platform key is not the login key');
-  denied('garbage');
-  denied('');
+  const denied = (xdr, why) => assert.rejects(s.auth.login(xdr), { status: 401, code: 'invalid_challenge' }, why);
+  await denied(challenge(), 'unsigned');
+  await denied(signXdr(challenge(), newKey(), s.config), 'signed by another key');
+  await denied(signXdr(signXdr(challenge(), kp, s.config), newKey(), s.config), 'extra signature');
+  await denied(signXdr(WebAuth.buildChallengeTx(newKey(), kp.publicKey(), 'localhost', 300, s.config.networkPassphrase, 'localhost'), kp, s.config), 'other server');
+  await denied(signXdr(WebAuth.buildChallengeTx(s.config.platform, kp.publicKey(), 'localhost', 300, s.config.networkPassphrase, 'localhost'), kp, s.config), 'platform key is not the login key');
+  await denied('garbage');
+  await denied('');
   const plain = new TransactionBuilder(new Account(kp.publicKey(), '1'), { fee: '100', networkPassphrase: s.config.networkPassphrase }).setTimeout(100).build();
-  denied(plain.toXDR(), 'not a challenge');
+  await denied(plain.toXDR(), 'not a challenge');
   const old = signXdr(challenge(), kp, s.config);
   clock += 301_000;
-  denied(old, 'expired');
+  await denied(old, 'expired');
   assert.throws(() => s.auth.challenge('nope'), { status: 400 });
 });
 
@@ -262,7 +267,7 @@ test('events: cap on open streams', async (t) => {
 
 test('rate limits: 429 with Retry-After, per route, and the window resets', async (t) => {
   let offset = 0;
-  const s = await serve(t, { now: () => Date.now() + offset });
+  const s = await serve(t, { now: () => Date.now() + offset, config: testConfig({ maxUnpaidPerClient: 100 }) });
   const address = newKey().publicKey();
   const ask = () => s.post('/oracle', { body: { question: 'q', payer: address } });
   for (let i = 0; i < 30; i += 1) assert.equal((await ask()).status, 402);
@@ -354,4 +359,66 @@ test('config: reports every problem at once, without values', () => {
   fails({ TRUST_PROXY: 'true' }, /TRUST_PROXY/);
   fails({ SOROBAN_RPC_URL: 'http://rpc.example' }, /https/);
   fails({ CORS_ORIGINS: 'https://a.example/path' }, /CORS_ORIGINS/);
+});
+
+// --- Hardening ---
+
+test('login: an existing account needs enough weight for its medium threshold', async (t) => {
+  const s = await serve(t);
+  const [account, other] = [newKey(), newKey()];
+  const login = async (...keys) => {
+    let xdr = (await s.get(`/auth/challenge?address=${account.publicKey()}`)).body.transaction;
+    for (const k of keys) xdr = signXdr(xdr, k, s.config);
+    return (await s.post('/auth/token', { body: { transaction: xdr } })).status;
+  };
+  const is = (signers, threshold) => s.chain.signers.set(account.publicKey(), { signers: signers.map(([k, weight]) => ({ key: k.publicKey(), weight })), threshold });
+  is([[account, 1]], 0);
+  assert.equal(await login(account), 200);
+  is([[other, 1]], 0); // the account's own key was disabled
+  assert.equal(await login(account), 401);
+  assert.equal(await login(other), 200);
+  is([[account, 1], [other, 1]], 2);
+  assert.equal(await login(account), 401);
+  assert.equal(await login(account, other), 200);
+  s.chain.accountSigners = async () => { throw new Error('rpc down'); };
+  assert.equal(await login(account, other), 503);
+});
+
+test('events: a replaced stream that cannot finish does not take the server down', async (t) => {
+  const s = await serve(t, { keepAliveMs: 10 });
+  const [a, b] = [newKey(), newKey()];
+  const [ta, tb] = [await s.login(a), await s.login(b)];
+  const { hostname, port } = new URL(s.base);
+  const socket = net.connect(port, hostname);
+  t.after(() => socket.destroy());
+  socket.on('error', () => {});
+  // Two requests on one connection: the second response has to wait for the first, which never ends.
+  socket.write([ta, tb].map((x) => `GET /app/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${x}\r\n\r\n`).join(''));
+  await until(() => s.dispatcher.onlineCount() === 2, 'both online');
+  const newer = await s.stream(tb);
+  await newer.wait('connected');
+  await sleep(100); // several keep-alives
+  assert.equal((await s.get('/health')).body.onlineWorkers, 2);
+});
+
+test('events: a frozen or full trustline gets its own answer, not the setup step', async (t) => {
+  const s = await serve(t);
+  const kp = newKey();
+  const token = await s.login(kp);
+  s.chain.unpayable.add(kp.publicKey());
+  const r = await s.stream(token);
+  assert.deepEqual([r.status, r.body.code], [403, 'trustline_unusable']);
+  assert.equal((await s.post('/app/answer', { token, body: { questionId: '1', answer: 'x' } })).body.code, 'trustline_unusable');
+  assert.equal((await s.post('/sponsor/onboard/build', { body: { address: kp.publicKey() } })).body.code, 'trustline_unusable');
+});
+
+test('unpaid questions are limited per client, and paying makes room', async (t) => {
+  const s = await serve(t, { config: testConfig({ maxUnpaidPerClient: 2 }) });
+  const payer = newKey();
+  const q = await s.ask(payer);
+  await s.ask(payer);
+  assert.equal((await s.ask(payer)).code, 'too_many_unpaid');
+  s.chain.pay(payer.publicKey(), q.questionId);
+  await s.claim(q);
+  assert.ok((await s.ask(payer)).questionId);
 });

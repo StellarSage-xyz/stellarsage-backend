@@ -55,7 +55,7 @@ The worker app and the oracle API are not hosted yet; run them locally with [Get
 | **Soroban smart contract** (Rust, `soroban-sdk` 23) | contract | Holds each question's USDC in escrow and settles it exactly once: resolve or refund |
 | **USDC through the Stellar Asset Contract** (SEP-41 token interface) | contract, backend | Payments, payouts and refunds are SAC `transfer` calls on Circle's testnet USDC |
 | **Stellar RPC** (`simulateTransaction`, `prepareTransaction`, `sendTransaction`, `getTransaction`, `getLedgerEntries`) | backend, demo-agent | Builds, simulates and submits every transaction; reads accounts and trustlines |
-| **SEP-10 web authentication** | backend, app | Login by signing a challenge transaction, also for accounts that don't exist yet |
+| **SEP-10 web authentication** | backend, app | Login by signing a challenge transaction, with the account's on-chain signers and medium threshold; accounts that don't exist yet sign with their own key |
 | **Sponsored reserves** (CAP-33) | backend | The platform pays the XLM reserve for a new worker's account and USDC trustline |
 | **Fee-bump transactions** (CAP-15) | backend | The platform pays the network fee, so an asker can pay with zero XLM |
 | **Stellar Wallets Kit** 2.8 | app | Multi-wallet connect and signing (Freighter, xBull, Albedo, LOBSTR and others) |
@@ -201,7 +201,7 @@ npm test
 npm start                # http://localhost:4000/health
 ```
 
-**With the web app:** `scripts/bundle.sh ../stellarsage-app/app` builds the app and writes `dist-bundle/`, a folder with the backend and the app in `public/`. Run it with `npm ci --omit=dev && npm start`, or deploy it as it is. For development, run the app separately and add its origin to `CORS_ORIGINS`.
+**With the web app:** `scripts/bundle.sh ../stellarsage-app/app` builds the app and writes `dist-bundle/`, a folder with the backend and the app in `public/`. Running it again updates the code and leaves `data/` and `.env` alone. Run it with `npm ci --omit=dev && npm start`, or deploy it as it is. For development, run the app separately and add its origin to `CORS_ORIGINS`.
 
 **Trying the whole loop:** run the demo agents in [stellarsage-app](https://github.com/StellarSage-xyz/stellarsage-app#demo-agents) against this backend.
 
@@ -232,10 +232,10 @@ Errors are `{ error, code }`. Times are ISO 8601. Tokens go in `Authorization: B
 | `GET /auth/challenge?address=G…` | | `{ transaction, networkPassphrase }`: a SEP-10 challenge, valid once within 5 minutes |
 | `POST /auth/token` `{ transaction }` | | `{ token, address, expiresAt }` |
 | `POST /auth/logout` | session | Ends the session and its event stream |
-| `GET /app/events` | session | Event stream: `connected`, `question`, `closed`, `result`, `replaced`. **403** `not_onboarded` without a usable USDC trustline |
+| `GET /app/events` | session | Event stream: `connected`, `question`, `closed`, `result`, `replaced`. **403** `not_onboarded` without a USDC trustline, `trustline_unusable` if it is frozen or full |
 | `POST /app/answer` `{ questionId, answer }` | session | **409** if closed or already answered, **403** for your own question |
 | `GET /app/me` | session | Totals and the 50 latest answers |
-| `GET /me/questions` | session | The 50 latest questions paid by this address |
+| `GET /me/questions` | session | The 50 latest questions whose payment was seen on-chain. Unpaid ones are left out, because anyone can create them for any address |
 | `POST /sponsor/onboard/build` `{ address }` | | `{ xdr }`: sponsored account and USDC trustline, to be signed |
 | `POST /sponsor/onboard/submit` `{ xdr }` | | `{ hash }`. **409** `stale_sequence`: build and sign again |
 | `POST /sponsor/pay` `{ xdr, payerAddress, questionId }` | | `{ hash }`: pays the network fee of the payer's `submit()` for an open question |
@@ -257,6 +257,8 @@ Per client IP (IPv6: per /64). Above a limit the reply is **429** with `Retry-Af
 | `/sponsor/onboard/build`, `/submit` | 20 / hour, 10 / hour |
 
 Each onboarding locks up to 1.5 XLM of the sponsor's balance as reserves (1 for a new account, 0.5 for the trustline), so there is also a cap for everybody together: `ONBOARD_DAILY_CAP` in any 24 hours, 50 by default, which is at most 75 XLM a day. `MAX_PENDING_QUESTIONS` and `MAX_STREAMS` answer **503** when full.
+
+A sponsored payment costs at most 0.2 XLM, resources included, and is only sent if it would succeed with the resources it declares. A question gets 3 tries, on top of the two `SPONSORED_FEES` caps; beyond them the reply is **429** `fee_cap`, and the payer can still send the transaction at their own cost.
 
 ### Configuration
 
@@ -286,7 +288,12 @@ The server checks all of these at startup and lists everything that is wrong.
 | `SESSION_TTL_MS` | `86400000` | Login lifetime |
 | `SHUTDOWN_TIMEOUT_MS` | `25000` | Longest wait for settlements after `SIGTERM` |
 | `ONBOARD_DAILY_CAP` | `50` | Sponsored onboardings in any 24 hours |
-| `MAX_PENDING_QUESTIONS` | `1000` | Open questions at one time |
+| `MAX_PENDING_QUESTIONS` | `5000` | Unpaid questions at one time, for everybody together |
+| `MAX_UNPAID_PER_CLIENT` | `20` | Unpaid questions at one time per client IP. Kept in memory; addresses are not stored |
+| `MAX_EXPIRED_QUESTIONS` | `10000` | Never-paid questions kept until `LATE_PAYMENT_GRACE_MS` ends; the oldest go first |
+| `SPONSORED_FEES_PER_PAYER` | `50` | Sponsored payments per payer in any 24 hours |
+| `SPONSORED_FEES_DAILY_CAP` | `1000` | Sponsored payments for everybody in any 24 hours |
+| `SETTLEMENT_RETRY_MS` | `3000` | Pause before a failed refund is sent again |
 | `MAX_STREAMS` | `500` | Workers online at one time |
 | `HORIZON_URL`, `SOROBAN_RPC_URL`, `NETWORK_PASSPHRASE` | testnet | Network. The server itself only uses RPC; Horizon is passed on to the web app |
 | `USDC_SAC_ID`, `USDC_ASSET_CODE`, `USDC_ASSET_ISSUER` | Circle testnet USDC | The payment asset |
@@ -302,7 +309,7 @@ The server checks all of these at startup and lists everything that is wrong.
 - **Every settlement transaction is stored before it is sent.** After any failure the server reads the contract first and records what really happened, including a refund the payer triggered with `reclaim`.
 - **Network reads** are tried up to three times, 6 seconds each. Sending a transaction is never repeated blindly.
 - **If a refund fails twice**, the status is `settlement_failed` and the sweeper keeps trying.
-- **The sweeper** runs at startup and every minute. It refunds questions that were in progress when the process stopped, paid questions nobody claimed in time, and payments that arrive after expiry (within `LATE_PAYMENT_GRACE_MS`; later ones can be taken back with `reclaim`).
+- **The sweeper** runs at startup and every minute. It refunds questions that were in progress when the process stopped, paid questions nobody claimed in time, and payments that arrive after expiry (within `LATE_PAYMENT_GRACE_MS`; later ones, and those whose question was dropped because of `MAX_EXPIRED_QUESTIONS`, can be taken back with `reclaim`).
 
 ### Logs
 

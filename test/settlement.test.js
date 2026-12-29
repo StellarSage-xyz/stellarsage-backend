@@ -273,7 +273,35 @@ test('sweeper: expired questions are left alone after the grace period', async (
   clock += s.config.latePaymentGraceMs + HOUR;
   s.chain.pay(payer, id);
   await s.oracle.sweep();
-  assert.equal(s.oracle.get(id).status, 'expired');
+  assert.equal(s.oracle.get(id), undefined); // forgotten: the payer can take the money back with reclaim()
+  assert.deepEqual(s.chain.settlements(), []);
+});
+
+test('unpaid questions do not pile up: only the newest expired ones are kept', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock, config: testConfig({ maxExpiredQuestions: 2 }) });
+  const ids = [1, 2, 3, 4].map(() => { clock += 1000; return s.issue(); });
+  clock += s.config.pendingTtlMs + 1;
+  await s.oracle.sweep(); // expires them
+  await s.oracle.sweep(); // drops the oldest
+  assert.deepEqual(ids.map((id) => Boolean(s.oracle.get(id))), [false, false, true, true]);
+});
+
+test('sweeper: questions being worked on do not crowd out refunds', async () => {
+  const s = service();
+  const busy = [s.issue(), s.issue()];
+  for (const id of busy) s.store.transition(id, ['awaiting_payment'], 'in_progress');
+  const late = s.issue();
+  const at = Date.now() + s.config.pendingTtlMs + 1;
+  assert.deepEqual(s.store.dueForSweep(at, HOUR, 2, busy), [late]);
+});
+
+test('the same settlement transaction can be recorded twice', () => {
+  const s = service();
+  const tx = { hash: 'h', questionId: s.issue(), method: 'refund', plan: {}, maxTime: 1, createdAt: 1 };
+  s.store.insertSettlementTx(tx);
+  s.store.insertSettlementTx(tx);
+  assert.equal(s.store.settlementTxs(tx.questionId).length, 1);
 });
 
 test('sweeper: paid, but the client never came back → refund', async () => {

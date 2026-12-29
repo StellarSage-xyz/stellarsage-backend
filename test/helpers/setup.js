@@ -1,4 +1,4 @@
-import { Keypair, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Account, Keypair, TransactionBuilder } from '@stellar/stellar-sdk';
 import { loadConfig } from '../../src/config.js';
 import { openStore } from '../../src/store.js';
 import { createDispatcher } from '../../src/dispatch.js';
@@ -26,7 +26,7 @@ export async function until(check, what = 'condition', ms = 3000) {
 
 export function testConfig(over = {}, env = {}) {
   const config = loadConfig({ ORACLE_CONTRACT_ID: CONTRACT, PLATFORM_SECRET: Keypair.random().secret(), ...env });
-  return { ...config, quorumTimeoutMs: 80, dataDir: ':memory:', ...over };
+  return { ...config, quorumTimeoutMs: 80, settlementRetryMs: 5, dataDir: ':memory:', ...over };
 }
 
 // The escrow contract and the network, in memory. `script` queues what the next settlement
@@ -62,6 +62,9 @@ export function fakeChain() {
     refund: (payer, id, onSigned) => c.settle('refund', payer, id, null, onSigned),
     outcome: async (hash) => c.txs.get(hash) ?? 'EXPIRED',
     usdcStatus: async (a) => ({ exists: !c.noTrustline.has(a), trustline: !c.noTrustline.has(a), payable: !c.unpayable.has(a) && !c.noTrustline.has(a) }),
+    accountFor: async (a) => new Account(a, '100'),
+    signers: new Map(), // address -> {signers, threshold}; others do not exist on the network
+    accountSigners: async (a) => c.signers.get(a) ?? null,
     settlements: () => c.calls.map((x) => x.method),
   };
   return c;
@@ -70,7 +73,7 @@ export function fakeChain() {
 export function makeService({ config = testConfig(), chain = fakeChain(), store = openStore(config.dataDir), now = Date.now, log = silentLog, reconcile } = {}) {
   const dispatcher = createDispatcher({ maxStreams: config.maxStreams, onAnswer: store.insertAnswer, now });
   const oracle = createOracle({ config, store, chain, dispatcher, reconcile: reconcile ?? createReconciler(config), log, now });
-  const auth = createAuth({ config, store, log, now });
+  const auth = createAuth({ config, store, chain, log, now });
   const sponsor = createSponsor({ config, store, chain, oracle, log, now });
   return { config, chain, store, dispatcher, oracle, auth, sponsor, log, now };
 }
