@@ -38,7 +38,10 @@ cp -R "$work/app/dist" "$work/bundle/public"
 printf 'node_modules/\ndata/\n.env\n' > "$work/bundle/.gitignore"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$work/bundle/$marker"
 
-rm -rf "$out"
-mkdir -p "$(dirname "$out")"
-mv "$work/bundle" "$out"
+# Replace only what this script makes. A server may run from here: its data/ and .env must survive.
+mkdir -p "$out"
+for item in src public package.json package-lock.json .env.example LICENSE .gitignore "$marker"; do
+  rm -rf "${out:?}/$item"
+  mv "$work/bundle/$item" "$out/$item"
+done
 echo "ready: $out  (cd there, npm ci --omit=dev, npm start)"
