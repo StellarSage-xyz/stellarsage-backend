@@ -27,12 +27,13 @@ export function fakeRpc(config) {
       }
       return { entries };
     },
-    async simulateTransaction() {
+    async simulateTransaction(tx) {
       if (s.simError) return { error: s.simError, latestLedger: 1000 };
       const q = s.question;
+      const more = tx.signatures.length ? 1 : 0; // as measured on testnet: a signed transaction needs slightly more
       return {
         latestLedger: 1000,
-        transactionData: new SorobanDataBuilder().setResources(1000, 100, 100).setResourceFee(50_000n),
+        transactionData: new SorobanDataBuilder().setResources(1000 + 4 * more, 100, 100).setResourceFee(50_000n + BigInt(more)),
         result: {
           retval: xdr.ScVal.scvMap([
             ['amount', nativeToScVal(q.amount, { type: 'i128' })],

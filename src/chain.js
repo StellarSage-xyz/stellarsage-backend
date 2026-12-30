@@ -1,6 +1,4 @@
-import {
-  Account, Address, Asset, BASE_FEE, Contract, Keypair, StrKey, TransactionBuilder, nativeToScVal, rpc, scValToNative, xdr,
-} from '@stellar/stellar-sdk';
+import { Account, Address, Asset, BASE_FEE, Contract, Keypair, nativeToScVal, Operation, rpc, scValToNative, StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { createQueue } from './queue.js';
 
 export const u64Arg = (v) => nativeToScVal(BigInt(v), { type: 'u64' });
@@ -189,9 +187,14 @@ export function createChain(config, { server, pollMs = 1500, readTimeoutMs = REA
     // Would this signed Soroban transaction succeed right now, with the resources it declares?
     // Simulation alone ignores the declared ones, and too few make it fail on-chain, for a fee.
     async wouldSucceed(tx) {
-      const sim = await read('simulateTransaction', tx);
-      if (rpc.Api.isSimulationError(sim)) return false;
-      return enoughResources(sorobanDataOf(tx), sim.transactionData.build());
+      // The payer's client simulated the bare call. With signatures and auth the numbers come out a
+      // little higher, so what it declares is compared with the same bare call.
+      const bare = new TransactionBuilder(new Account(tx.source, '0'), { fee: BASE_FEE, networkPassphrase: config.networkPassphrase, timebounds: tx.timeBounds })
+        .addOperation(Operation.invokeHostFunction({ func: tx.operations[0].func, auth: [] }))
+        .build();
+      const [signed, plain] = await Promise.all([read('simulateTransaction', tx), read('simulateTransaction', bare)]);
+      if (rpc.Api.isSimulationError(signed) || rpc.Api.isSimulationError(plain)) return false;
+      return enoughResources(sorobanDataOf(tx), plain.transactionData.build());
     },
     sendAndConfirm,
     runFor: (address, job) => queueFor(address).run(job),
