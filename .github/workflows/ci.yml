@@ -8,10 +8,13 @@ permissions:
   contents: read
 jobs:
   test:
+    name: test (${{ matrix.major }}) # the branch rules require these names
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: ['22.13.0', 24]
+        include:
+          - { major: 22, node: '22.13.0' } # the oldest version we support
+          - { major: 24, node: 24 }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
