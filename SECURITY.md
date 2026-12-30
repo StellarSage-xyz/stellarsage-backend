@@ -16,4 +16,4 @@ We aim to acknowledge reports within 3 business days.
 
 ## Status
 
-v0.1 runs on **Stellar testnet only** and has **not been audited**. Known limitations are listed in the README and tracked as public issues. Reports of those exact items are still welcome if you've found a new way to exploit them.
+v0.2 runs on **Stellar testnet only** and has **not been audited**. Known limitations are listed in the README and tracked as public issues. Reports of those exact items are still welcome if you've found a new way to exploit them.
