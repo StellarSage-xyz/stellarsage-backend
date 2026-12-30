@@ -422,3 +422,17 @@ test('unpaid questions are limited per client, and paying makes room', async (t)
   await s.claim(q);
   assert.ok((await s.ask(payer)).questionId);
 });
+
+test('events: after logout a stalled worker is offline at once', async (t) => {
+  const s = await serve(t, { keepAliveMs: 10 });
+  const [a, b] = [newKey(), newKey()];
+  const [ta, tb] = [await s.login(a), await s.login(b)];
+  const { hostname, port } = new URL(s.base);
+  const socket = net.connect(port, hostname);
+  t.after(() => socket.destroy());
+  socket.on('error', () => {});
+  socket.write([ta, tb].map((x) => `GET /app/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${x}\r\n\r\n`).join(''));
+  await until(() => s.dispatcher.onlineCount() === 2, 'both online');
+  await s.post('/auth/logout', { token: tb }); // its response waits behind the first one and cannot finish
+  await until(() => s.dispatcher.onlineCount() === 1, 'offline');
+});

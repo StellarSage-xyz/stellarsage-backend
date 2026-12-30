@@ -35,7 +35,10 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
   // Unpaid questions per client, in memory only: client addresses are never stored.
   const unpaidBy = new Map(); // client -> question ids
   function unpaidOf(client) {
-    const ids = (unpaidBy.get(client) ?? []).filter((id) => store.getQuestion(id)?.status === 'awaiting_payment');
+    const ids = (unpaidBy.get(client) ?? []).filter((id) => {
+      const q = store.getQuestion(id);
+      return q?.status === 'awaiting_payment' && q.expires_at > now();
+    });
     if (ids.length) unpaidBy.set(client, ids); else unpaidBy.delete(client);
     return ids;
   }
@@ -46,7 +49,7 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
     if (mine.length >= config.maxUnpaidPerClient) {
       throw new ApiError(429, 'too_many_unpaid', 'you have too many unpaid questions: pay for one or wait for them to expire', { retryAfter: 60 });
     }
-    if (store.countUnpaid() >= config.maxPendingQuestions) {
+    if (store.countUnpaid(now()) >= config.maxPendingQuestions || store.countActive() >= config.maxActiveQuestions) {
       throw new ApiError(503, 'busy', 'too many open questions, try again shortly', { retryAfter: 60 });
     }
     const accessToken = newToken();
@@ -77,9 +80,10 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
 
   // Starts work on a paid question at most once. Returns {done} for the caller that started it.
   async function start(id) {
-    if (store.getQuestion(id).status === 'in_progress') return {};
+    if (store.getQuestion(id)?.status === 'in_progress') return {};
     await busy.get(id); // the sweeper is looking at it right now
     const row = store.getQuestion(id);
+    if (!row) return {}; // deleted a moment ago
     if (row.status === 'expired') await recover(id); // a payment that arrived too late is refunded right away
     if (row.status !== 'awaiting_payment') return {};
 
@@ -107,6 +111,9 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
       return {};
     }
     if (stopping) throw new ApiError(503, 'busy', 'the service is restarting, try again shortly', { retryAfter: 30 });
+    // Settlements go out one by one, and must be done before the payer can reclaim. A question that
+    // has to wait too long for its turn is refunded by the sweeper.
+    if (store.countActive() >= config.maxActiveQuestions) throw new ApiError(503, 'busy', 'too many questions in progress, your payment is safe: try again shortly', { retryAfter: 15 });
     // No await from here to track(): two requests, or a request and the sweeper, cannot both pass.
     if (busy.has(id) || !store.transition(id, ['awaiting_payment'], 'in_progress')) return {};
     store.setAmount(id, escrow.amount);
@@ -277,6 +284,7 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
       const unpaid = ['awaiting_payment', 'expired'].includes(row.status);
       if (state === 'missing') {
         if (!unpaid) return markFailed(id, new Error('escrow entry not found'));
+        if (row.status === 'expired' && row.expires_at <= now() - config.latePaymentGraceMs) return store.deleteExpired(id); // checked one last time
         if (store.transition(id, ['awaiting_payment'], 'expired')) log.info('question_expired', { questionId: id });
         return postpone(id, HOUR);
       }
@@ -292,17 +300,20 @@ export function createOracle({ config, store, chain, dispatcher, reconcile, log,
   function sweep() {
     sweeping ??= (async () => {
       try {
-        store.purge(now(), config.latePaymentGraceMs, config.maxExpiredQuestions);
+        store.purge(now(), config.maxExpiredQuestions, [...busy.keys()]);
         for (const client of [...unpaidBy.keys()]) unpaidOf(client);
-        const ids = store.dueForSweep(now(), config.latePaymentGraceMs, 200, [...busy.keys()]);
-        const next = async () => { while (ids.length && !stopping) await recover(ids.shift()); };
-        await Promise.all([next(), next(), next(), next()]);
+        const seen = new Set(); // each question once per sweep
+        while (!stopping) {
+          const ids = store.dueForSweep(now(), 200, [...busy.keys(), ...seen]);
+          if (!ids.length) break;
+          for (const id of ids) seen.add(id);
+          const next = async () => { while (ids.length && !stopping) await recover(ids.shift()); };
+          await Promise.all([next(), next(), next(), next()]);
+        }
       } catch (e) {
         log.error('sweep_error', { error: e.message });
-      } finally {
-        sweeping = null;
       }
-    })();
+    })().finally(() => { sweeping = null; }); // not inside: a sweep with nothing to do ends before `sweeping` is set
     return sweeping;
   }
 

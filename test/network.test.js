@@ -272,19 +272,20 @@ test('onboarding: the sponsor co-signs nothing but its own transaction', async (
 
 // --- Sponsored payment ---
 
-function payment(config, id, { from = payer, amount = PRICE, contract = CONTRACT, method = 'submit', fee = BASE_FEE, timeout = 60, source = from, resources = [1000, 100, 100], resourceFee = 50_000n } = {}) {
+function payment(config, id, { from = payer, amount = PRICE, contract = CONTRACT, method = 'submit', fee = BASE_FEE, timeout = 60, source = from, resources = [1000, 100, 100], resourceFee = 50_000n, signer = source } = {}) {
   const tx = new TransactionBuilder(new Account(source.publicKey(), '5'), { fee, networkPassphrase: config.networkPassphrase })
     .addOperation(new Contract(contract).call(method, addressArg(from.publicKey()), u64Arg(id), i128Arg(amount)))
     .setTimeout(timeout)
     .setSorobanData(new SorobanDataBuilder().setResources(...resources).setResourceFee(resourceFee).build())
     .build();
-  tx.sign(source);
+  if (signer) tx.sign(signer);
   return tx.toXDR();
 }
 const issue = (s) => s.oracle.issue({ question: 'q', options: null, payer: payer.publicKey() }).questionId;
 
 test('sponsored payment: fee-bumps the payer\'s submit()', async () => {
   const s = setup();
+  s.server.accounts.add(payer.publicKey());
   s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
   const id = issue(s);
   assert.match(await s.sponsor.payFee(payment(s.config, id), payer.publicKey(), id), /^[0-9a-f]{64}$/);
@@ -293,6 +294,7 @@ test('sponsored payment: fee-bumps the payer\'s submit()', async () => {
 
 test('sponsored payment: anything else is refused before it is sent', async () => {
   const s = setup();
+  s.server.accounts.add(payer.publicKey());
   s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
   const id = issue(s);
   const P = payer.publicKey();
@@ -308,6 +310,10 @@ test('sponsored payment: anything else is refused before it is sent', async () =
   await refused(payment(s.config, id, { resourceFee: 1_990_000n })); // with our own fee on top it is over 0.2 XLM
   await refused(payment(s.config, id, { resources: [500, 100, 100] }), 'payment_would_fail'); // sure to run out on-chain
   await refused(payment(s.config, id, { resourceFee: 10_000n }), 'payment_would_fail');
+  await refused(payment(s.config, id, { resourceFee: 49_999n }), 'payment_would_fail'); // no tolerance: it would fail at our expense
+  await refused(payment(s.config, id, { resources: [1000, 100, 99] }), 'payment_would_fail');
+  await refused(payment(s.config, id, { signer: null }));
+  await refused(payment(s.config, id, { signer: worker }));
   await refused(payment(s.config, id, { timeout: 3600 }));
   await refused('garbage');
   s.server.simError = 'HostError: balance is not sufficient';
@@ -319,6 +325,7 @@ test('sponsored payment: anything else is refused before it is sent', async () =
 
 test('sponsored payment: the same question is not paid twice at the same time', async () => {
   const s = setup();
+  s.server.accounts.add(payer.publicKey());
   s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
   const id = issue(s);
   const results = await Promise.allSettled([1, 2].map(() => s.sponsor.payFee(payment(s.config, id), payer.publicKey(), id)));
@@ -329,6 +336,7 @@ test('sponsored payment: the same question is not paid twice at the same time', 
 
 test('sponsored payment: the total stays within 0.2 XLM, and tries are limited', async () => {
   const s = setup({ sponsoredFeesPerPayer: 4 });
+  s.server.accounts.add(payer.publicKey());
   s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
   s.server.txStatus = 'FAILED';
   const pay = (id) => s.sponsor.payFee(payment(s.config, id), payer.publicKey(), id);
@@ -341,6 +349,7 @@ test('sponsored payment: the total stays within 0.2 XLM, and tries are limited',
   assert.ok(s.server.sent.every((tx) => BigInt(tx.fee) <= 2_000_000n));
 
   const busy = setup();
+  busy.server.accounts.add(payer.publicKey());
   busy.server.question = s.server.question;
   busy.server.sendStatus = 'TRY_AGAIN_LATER';
   const id = issue(busy);
@@ -359,4 +368,24 @@ test('accountSigners: own key, other signers and medium threshold as the network
   assert.deepEqual(await chain.accountSigners(a.publicKey()), { signers: [{ key: b.publicKey(), weight: 3 }], threshold: 2 });
   server.getLedgerEntries = async () => ({ entries: [{ val: { type: 'account', value: entry(1, 0) } }] });
   assert.equal((await chain.accountSigners(a.publicKey())).signers.length, 2);
+});
+
+test('sponsored payment: one client cannot use up the budget of everybody', async () => {
+  const s = setup({ sponsoredFeesPerClient: 2 });
+  s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
+  const pay = (kp, client, timeout) => {
+    s.server.accounts.add(kp.publicKey());
+    const id = s.oracle.issue({ question: 'q', options: null, payer: kp.publicKey() }).questionId;
+    return s.sponsor.payFee(payment(s.config, id, { from: kp, timeout }), kp.publicKey(), id, client);
+  };
+  await pay(newKey(), 'a');
+  await pay(newKey(), 'a');
+  await assert.rejects(pay(newKey(), 'a'), { status: 429, code: 'fee_cap' }); // a new address does not help
+  await pay(newKey(), 'b');
+  s.server.sendStatus = 'TRY_AGAIN_LATER';
+  await assert.rejects(pay(newKey(), 'b'), { status: 502 }); // cost nothing, so it is not counted
+  s.server.sendStatus = 'PENDING';
+  await pay(newKey(), 'b');
+  s.advance(86_400_001);
+  await pay(newKey(), 'a', 86_400 + 60);
 });

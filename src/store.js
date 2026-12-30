@@ -104,7 +104,9 @@ export function openStore(dataDir) {
         .run(q.id, q.payer, q.question, q.options ? JSON.stringify(q.options) : null, q.tokenHash, q.createdAt, q.expiresAt, q.expiresAt).changes === 1;
     },
     getQuestion: (id) => questionRow(sql('SELECT * FROM questions WHERE id = ?').get(id)),
-    countUnpaid: () => sql("SELECT COUNT(*) AS n FROM questions WHERE status = 'awaiting_payment'").get().n,
+    countUnpaid: (now) => sql("SELECT COUNT(*) AS n FROM questions WHERE status = 'awaiting_payment' AND expires_at > ?").get(now).n,
+    countActive: () => sql("SELECT COUNT(*) AS n FROM questions WHERE status = 'in_progress'").get().n,
+    deleteExpired: (id) => sql("DELETE FROM questions WHERE id = ? AND status = 'expired'").run(id),
     // Only questions whose payment was seen on-chain: anyone can create an unpaid one for any address.
     questionsByPayer: (payer, limit) => sql('SELECT * FROM questions WHERE payer = ? AND amount IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT ?').all(payer, limit).map(questionRow),
 
@@ -117,12 +119,12 @@ export function openStore(dataDir) {
     scheduleCheck: (id, at) => sql('UPDATE questions SET next_check_at = ?, checks = checks + 1 WHERE id = ?').run(at, id),
 
     // Work for the sweeper, money at risk first.
-    dueForSweep(now, graceMs, limit, busy = []) {
+    dueForSweep(now, limit, skip = []) {
       return sql(`SELECT id FROM questions
         WHERE id NOT IN (SELECT value FROM json_each(?)) AND (status = 'in_progress'
-           OR (next_check_at <= ? AND (status IN ('settlement_failed', 'awaiting_payment') OR (status = 'expired' AND expires_at > ?))))
+           OR (next_check_at <= ? AND status IN ('settlement_failed', 'awaiting_payment', 'expired')))
         ORDER BY CASE status WHEN 'expired' THEN 2 WHEN 'awaiting_payment' THEN 1 ELSE 0 END, next_check_at LIMIT ?`)
-        .all(JSON.stringify(busy), now, now - graceMs, limit).map((r) => r.id);
+        .all(JSON.stringify(skip), now, limit).map((r) => r.id);
     },
 
     // Records the final outcome with what each worker gets. False if it was already recorded.
@@ -176,17 +178,18 @@ export function openStore(dataDir) {
         return sql('INSERT INTO sponsored_fees (question_id, payer, created_at) VALUES (?, ?, ?)').run(questionId, payer, now).lastInsertRowid;
       });
     },
+    feesToday: (now) => sql('SELECT COUNT(*) AS n FROM sponsored_fees WHERE created_at > ?').get(now - DAY).n,
     releaseFee: (id) => sql('DELETE FROM sponsored_fees WHERE id = ?').run(id),
 
-    // Drops what no longer matters. Paid questions are kept.
-    purge(now, graceMs, maxExpired = 10_000) {
+    // Drops what no longer matters. Paid questions are kept, and so are the `busy` ones.
+    purge(now, maxExpired, busy = []) {
       sql('DELETE FROM sessions WHERE expires_at <= ?').run(now);
       sql('DELETE FROM used_challenges WHERE expires_at <= ?').run(now);
       sql('DELETE FROM onboardings WHERE created_at <= ?').run(now - 2 * DAY);
       sql('DELETE FROM sponsored_fees WHERE created_at <= ?').run(now - 2 * DAY);
-      // Never paid. Cost nothing to create, so they must not pile up: only the newest are kept until the grace period ends.
-      sql("DELETE FROM questions WHERE status = 'expired' AND expires_at <= ?").run(now - graceMs);
-      sql(`DELETE FROM questions WHERE id IN (SELECT id FROM questions WHERE status = 'expired' ORDER BY expires_at DESC LIMIT -1 OFFSET ?)`).run(maxExpired);
+      // Never paid. Cost nothing to create, so they must not pile up: only the newest are kept. The oracle deletes them after the grace period.
+      sql(`DELETE FROM questions WHERE id IN (SELECT id FROM questions WHERE status = 'expired' ORDER BY expires_at DESC LIMIT -1 OFFSET ?)
+        AND id NOT IN (SELECT value FROM json_each(?))`).run(maxExpired, JSON.stringify(busy));
     },
   };
 }

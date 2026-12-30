@@ -46,6 +46,11 @@ export function createDispatcher({ maxStreams, onAnswer = () => {}, now = Date.n
     disconnect(address, stream) {
       if (workers.get(address) === stream) workers.delete(address);
     },
+    // Ends a stream from our side. The worker is offline at once, even if the client stalls.
+    drop(address, stream) {
+      if (workers.get(address) === stream) workers.delete(address);
+      close(stream);
+    },
     notify(address, event, data) {
       const stream = workers.get(address);
       if (stream) send(stream, event, data);

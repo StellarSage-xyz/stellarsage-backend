@@ -15,7 +15,7 @@ export function fakeRpc(config) {
       const entries = [];
       for (const key of keys) {
         const address = StrKey.encodeEd25519PublicKey(key.value.accountId.ed25519.value);
-        if (key.type === 'account' && s.accounts.has(address)) entries.push({ val: { type: 'account', value: {} } });
+        if (key.type === 'account' && s.accounts.has(address)) entries.push({ val: { type: 'account', value: { thresholds: { value: [1, 0, 0, 0] }, signers: [] } } });
         const line = s.trustlines.get(address);
         if (key.type === 'trustline' && line) {
           const value = new xdr.TrustLineEntry({

@@ -108,6 +108,7 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
     const respondAsync = /(^|,)\s*respond-async\s*(;|,|$)/i.test(req.get('Prefer') ?? '');
     if (done && !respondAsync) await done;
     const q = oracle.get(id);
+    if (!q) throw new ApiError(404, 'not_found', 'no such question for this token');
     if (q.status === 'awaiting_payment') throw new ApiError(402, 'payment_required', 'payment not found on-chain');
     if (q.status === 'in_progress') return res.status(202).json({ questionId: id, status: q.status });
     res.json(publicView(q));
@@ -143,7 +144,7 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
     res.on('error', (e) => log.warn('stream_error', { error: e.message }));
     const keepAlive = setInterval(() => {
       if (res.writableEnded || res.destroyed) return clearInterval(keepAlive);
-      if (auth.session(token) !== worker) return res.end(); // logged out or expired
+      if (auth.session(token) !== worker) return dispatcher.drop(worker, res); // logged out or expired
       res.write(': keep-alive\n\n');
     }, keepAliveMs);
     res.on('close', () => { clearInterval(keepAlive); dispatcher.disconnect(worker, res); });
@@ -190,7 +191,7 @@ export function createApp({ config, store, oracle, auth, sponsor, dispatcher, lo
     res.json({ hash: await sponsor.submitOnboarding(xdrField(req)) });
   }));
   app.post('/sponsor/pay', limit('pay', 30, MINUTE), route(async (req, res) => {
-    res.json({ hash: await sponsor.payFee(xdrField(req), req.body.payerAddress, String(req.body.questionId ?? '')) });
+    res.json({ hash: await sponsor.payFee(xdrField(req), req.body.payerAddress, String(req.body.questionId ?? ''), ipKey(clientIp(req, config.trustProxy))) });
   }));
 
   // --- Web app ---

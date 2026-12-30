@@ -256,9 +256,9 @@ Per client IP (IPv6: per /64). Above a limit the reply is **429** with `Retry-Af
 | `/sponsor/pay` | 30 / minute |
 | `/sponsor/onboard/build`, `/submit` | 20 / hour, 10 / hour |
 
-Each onboarding locks up to 1.5 XLM of the sponsor's balance as reserves (1 for a new account, 0.5 for the trustline), so there is also a cap for everybody together: `ONBOARD_DAILY_CAP` in any 24 hours, 50 by default, which is at most 75 XLM a day. `MAX_PENDING_QUESTIONS` and `MAX_STREAMS` answer **503** when full.
+Each onboarding locks up to 1.5 XLM of the sponsor's balance as reserves (1 for a new account, 0.5 for the trustline), so there is also a cap for everybody together: `ONBOARD_DAILY_CAP` in any 24 hours, 50 by default, which is at most 75 XLM a day. `MAX_PENDING_QUESTIONS`, `MAX_ACTIVE_QUESTIONS` and `MAX_STREAMS` answer **503** when full.
 
-A sponsored payment costs at most 0.2 XLM, resources included, and is only sent if it would succeed with the resources it declares. A question gets 3 tries, on top of the two `SPONSORED_FEES` caps; beyond them the reply is **429** `fee_cap`, and the payer can still send the transaction at their own cost.
+A sponsored payment costs at most 0.2 XLM, resources included, and is only sent if it would succeed with the resources it declares. It must carry the payer's signature. A question gets 3 tries, on top of the `SPONSORED_FEES` caps, and the log warns (`sponsored_fees_nearly_used_up`) from 80% of the daily one; beyond them the reply is **429** `fee_cap`, and the payer can still send the transaction at their own cost.
 
 ### Configuration
 
@@ -289,9 +289,11 @@ The server checks all of these at startup and lists everything that is wrong.
 | `SHUTDOWN_TIMEOUT_MS` | `25000` | Longest wait for settlements after `SIGTERM` |
 | `ONBOARD_DAILY_CAP` | `50` | Sponsored onboardings in any 24 hours |
 | `MAX_PENDING_QUESTIONS` | `5000` | Unpaid questions at one time, for everybody together |
+| `MAX_ACTIVE_QUESTIONS` | `200` | Paid questions being answered or settled at one time. Settlements go out one by one, so keep this well below what fits in the hour before `reclaim` opens |
 | `MAX_UNPAID_PER_CLIENT` | `20` | Unpaid questions at one time per client IP. Kept in memory; addresses are not stored |
-| `MAX_EXPIRED_QUESTIONS` | `10000` | Never-paid questions kept until `LATE_PAYMENT_GRACE_MS` ends; the oldest go first |
+| `MAX_EXPIRED_QUESTIONS` | `10000` | Never-paid questions kept until `LATE_PAYMENT_GRACE_MS` ends and one last payment check; above this number the oldest go first |
 | `SPONSORED_FEES_PER_PAYER` | `50` | Sponsored payments per payer in any 24 hours |
+| `SPONSORED_FEES_PER_CLIENT` | `100` | Sponsored payments per client IP in any 24 hours. Kept in memory, so a restart resets it |
 | `SPONSORED_FEES_DAILY_CAP` | `1000` | Sponsored payments for everybody in any 24 hours |
 | `SETTLEMENT_RETRY_MS` | `3000` | Pause before a failed refund is sent again |
 | `MAX_STREAMS` | `500` | Workers online at one time |

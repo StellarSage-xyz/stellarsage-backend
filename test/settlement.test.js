@@ -264,17 +264,22 @@ test('sweeper: unpaid question expires, and a late payment in the grace period i
   assert.deepEqual(s.chain.settlements(), ['refund']);
 });
 
-test('sweeper: expired questions are left alone after the grace period', async () => {
+test('sweeper: expired questions are checked one last time, then forgotten', async () => {
   let clock = Date.now();
   const s = service({ now: () => clock });
-  const id = s.issue();
+  const [id, late] = [s.issue(), s.issue()];
   clock += s.config.pendingTtlMs + 1;
   await s.oracle.sweep();
   clock += s.config.latePaymentGraceMs + HOUR;
-  s.chain.pay(payer, id);
+  s.chain.pay(payer, late); // after the last hourly check
+  s.chain.readsFail = 2;
   await s.oracle.sweep();
-  assert.equal(s.oracle.get(id), undefined); // forgotten: the payer can take the money back with reclaim()
-  assert.deepEqual(s.chain.settlements(), []);
+  assert.ok(s.oracle.get(id)); // not known yet, so not forgotten
+  clock += HOUR;
+  await s.oracle.sweep();
+  assert.equal(s.oracle.get(id), undefined);
+  assert.equal(s.oracle.get(late).status, 'refunded');
+  assert.deepEqual(s.chain.settlements(), ['refund']);
 });
 
 test('unpaid questions do not pile up: only the newest expired ones are kept', async () => {
@@ -293,7 +298,49 @@ test('sweeper: questions being worked on do not crowd out refunds', async () => 
   for (const id of busy) s.store.transition(id, ['awaiting_payment'], 'in_progress');
   const late = s.issue();
   const at = Date.now() + s.config.pendingTtlMs + 1;
-  assert.deepEqual(s.store.dueForSweep(at, HOUR, 2, busy), [late]);
+  assert.deepEqual(s.store.dueForSweep(at, 2, busy), [late]);
+});
+
+test('sweeper: a flood of unpaid questions is cleared in one sweep and stops counting when it expires', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock, config: testConfig({ maxPendingQuestions: 450 }) });
+  for (let i = 0; i < 449; i += 1) s.issue();
+  const paid = s.issue();
+  assert.throws(() => s.issue(), { code: 'busy' });
+  s.chain.pay(payer, paid);
+  clock += s.config.pendingTtlMs + 1;
+  s.issue(); // room again before the sweeper ran
+  await s.oracle.sweep();
+  assert.equal(s.oracle.get(paid).status, 'refunded');
+  assert.equal(s.store.countUnpaid(0), 1);
+});
+
+test('a question somebody is working on is never deleted', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock });
+  const id = s.issue();
+  clock += s.config.pendingTtlMs + 1;
+  await s.oracle.sweep();
+  s.store.purge(clock, 0, [id]);
+  assert.ok(s.oracle.get(id));
+  s.store.purge(clock, 0);
+  assert.equal(s.oracle.get(id), undefined);
+  assert.deepEqual(await s.oracle.start(id), {});
+});
+
+test('questions in progress are limited; a paid one that has to wait is not lost', async () => {
+  let clock = Date.now();
+  const s = service({ now: () => clock, config: testConfig({ maxActiveQuestions: 1 }) });
+  const [a, b] = [s.issue(), s.issue()];
+  s.chain.pay(payer, a);
+  s.chain.pay(payer, b);
+  const first = await s.oracle.start(a);
+  await assert.rejects(s.oracle.start(b), { status: 503, code: 'busy' });
+  assert.throws(() => s.issue(), { status: 503, code: 'busy' });
+  await first.done;
+  assert.equal(s.oracle.get(b).status, 'awaiting_payment');
+  await (await s.oracle.start(b)).done;
+  assert.equal(s.oracle.get(b).status, 'refunded'); // nobody is online
 });
 
 test('the same settlement transaction can be recorded twice', () => {

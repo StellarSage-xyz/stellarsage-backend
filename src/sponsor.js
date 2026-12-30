@@ -8,6 +8,7 @@ const FEE_BUMP_MAX = 2_000_000n; // 0.2 XLM: the most one sponsored payment can 
 const FEE_BUMP_BASE = 10_000n; // inclusion fee bid per operation, stroops
 const FEE_TRIES_PER_QUESTION = 3;
 const READY_CACHE_MS = 600_000;
+const DAY = 86_400_000;
 
 const invalid = (message) => new ApiError(400, 'invalid_transaction', message);
 const unavailable = (e) => (e instanceof ApiError ? e : new ApiError(503, 'network_unavailable', 'could not read from the network, try again shortly', { retryAfter: 5 }));
@@ -31,6 +32,26 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
   };
   const unusable = () => new ApiError(403, 'trustline_unusable', 'this account\'s USDC trustline is frozen or full: it cannot receive a payout');
   const capReached = () => new ApiError(429, 'onboarding_cap', 'the daily limit of sponsored accounts is reached, try again tomorrow', { retryAfter: 3600 });
+
+  const feeCap = () => new ApiError(429, 'fee_cap', 'the limit of sponsored payments is reached: pay the network fee yourself or try again tomorrow', { retryAfter: 3600 });
+
+  // Sponsored fees per client in the last 24 hours, in memory only: client addresses are never stored.
+  const feesBy = new Map(); // client -> [{slot, at}]
+  const feesOf = (client) => (feesBy.get(client) ?? []).filter((f) => f.at > now() - DAY);
+  function bookFee(client, slot) {
+    for (const key of [...feesBy.keys()]) if (!feesOf(key).length) feesBy.delete(key);
+    feesBy.set(client, [...feesOf(client), { slot, at: now() }]);
+  }
+
+  // Simulation does not look at signatures, so without this anyone could use up a payer's tries.
+  async function signedBy(tx, address) {
+    if (!tx.signatures.length) return false;
+    const account = await chain.accountSigners(address);
+    if (!account) return false;
+    const signed = (key) => tx.signatures.some((s) => Keypair.fromPublicKey(key).verify(tx.hash(), s.signature.toBytes()));
+    const weight = account.signers.filter((s) => signed(s.key)).reduce((sum, s) => sum + s.weight, 0);
+    return weight >= Math.max(1, account.threshold);
+  }
 
   // The one transaction shape the sponsor signs. Used both to build it and to check it.
   function onboardingTx(address, { createAccount, sequence, maxTime }) {
@@ -116,7 +137,7 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
 
     // Pays the network fee for a signed submit() of a question this service issued to this payer.
     // The fee source of a fee-bump does not use up a sequence number, so this needs no queue.
-    async payFee(signedXdr, payer, questionId) {
+    async payFee(signedXdr, payer, questionId, client = null) {
       requireAddress(payer);
       if (!oracle.isPayable(questionId, payer)) throw new ApiError(400, 'not_payable', 'unknown, expired or already paid question for this payer');
       const inner = parse(signedXdr);
@@ -141,21 +162,29 @@ export function createSponsor({ config, store, chain, oracle, log, now = Date.no
       paying.add(questionId);
       let slot = null;
       try {
+        if (!(await signedBy(inner, payer))) throw invalid('the transaction must be signed by the payer');
         // A transaction that fails on-chain still costs us the fee.
         if (!(await chain.wouldSucceed(inner))) throw new ApiError(400, 'payment_would_fail', 'the payment would fail: check the USDC balance');
         const bump = TransactionBuilder.buildFeeBumpTransaction(config.platform, base.toString(), inner, networkPassphrase);
         if (BigInt(bump.fee) > FEE_BUMP_MAX) throw invalid('network fee too high to sponsor');
+        if (client !== null && feesOf(client).length >= config.sponsoredFeesPerClient) throw feeCap();
         slot = store.reserveFee({
           questionId, payer, now: now(), perQuestion: FEE_TRIES_PER_QUESTION, perPayer: config.sponsoredFeesPerPayer, total: config.sponsoredFeesDailyCap,
         });
-        if (slot === null) throw new ApiError(429, 'fee_cap', 'the limit of sponsored payments is reached: pay the network fee yourself or try again tomorrow', { retryAfter: 3600 });
+        if (slot === null) throw feeCap();
+        if (client !== null) bookFee(client, slot);
+        const used = store.feesToday(now());
+        if (used >= config.sponsoredFeesDailyCap * 0.8) log.warn('sponsored_fees_nearly_used_up', { used, cap: config.sponsoredFeesDailyCap });
         bump.sign(config.platform);
         const hash = await chain.sendAndConfirm(bump, maxTime);
         log.info('payment_sponsored', { questionId, payer, tx: hash });
         return hash;
       } catch (e) {
         if (e instanceof ApiError) throw e;
-        if (slot !== null && e.sent === false) store.releaseFee(slot); // never reached the network, cost nothing
+        if (slot !== null && e.sent === false) { // never reached the network, cost nothing
+          store.releaseFee(slot);
+          if (client !== null) feesBy.set(client, feesOf(client).filter((f) => f.slot !== slot));
+        }
         log.warn('payment_failed', { questionId, error: e.message });
         throw new ApiError(502, 'network_error', 'the payment was not confirmed: check the question before you pay again');
       } finally {

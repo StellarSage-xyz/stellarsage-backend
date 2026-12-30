@@ -36,10 +36,10 @@ export const sorobanDataOf = (tx) => {
   return ext.type === 'sorobanData' ? ext.value : null;
 };
 
-// Both sides come from the same simulation a few seconds apart, so a small margin is plenty.
+// No tolerance: with less than the simulation asks for, a payment can be made to fail at our expense.
 function enoughResources(declared, needed) {
   if (!declared) return false;
-  const enough = (have, want) => Number(have) * 10 >= Number(want) * 9;
+  const enough = (have, want) => BigInt(have) >= BigInt(want);
   const [d, n] = [declared.resources, needed.resources];
   const keys = (list) => list.map((k) => k.toXDR('base64'));
   const write = new Set(keys(d.footprint.readWrite));
