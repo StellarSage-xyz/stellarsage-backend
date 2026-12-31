@@ -311,7 +311,8 @@ test('sponsored payment: anything else is refused before it is sent', async () =
   await refused(payment(s.config, id, { resourceFee: 1_990_000n })); // with our own fee on top it is over 0.2 XLM
   await refused(payment(s.config, id, { resources: [500, 100, 100] }), 'payment_would_fail'); // sure to run out on-chain
   await refused(payment(s.config, id, { resourceFee: 10_000n }), 'payment_would_fail');
-  await refused(payment(s.config, id, { resourceFee: 49_999n }), 'payment_would_fail'); // no tolerance: it would fail at our expense
+  await refused(payment(s.config, id, { resourceFee: 48_900n }), 'payment_would_fail'); // more than drift: it could fail at our expense
+  await refused(payment(s.config, id, { resources: [970, 100, 100] }), 'payment_would_fail');
   await refused(payment(s.config, id, { resources: [1000, 100, 99] }), 'payment_would_fail');
   await refused(payment(s.config, id, { signer: null }));
   await refused(payment(s.config, id, { signer: worker }));
@@ -411,4 +412,13 @@ test('low balance: reserves do not count, both accounts are checked, and failure
   s.server.getLedgerEntries = async () => { throw new Error('rpc down'); };
   await check();
   assert.deepEqual(seen, [['balance_check_failed'], ['balance_check_failed']]);
+});
+
+test('sponsored payment: the estimate may move a little while the payer signs', async () => {
+  const s = setup();
+  s.server.accounts.add(payer.publicKey());
+  s.server.question = { payer: payer.publicKey(), amount: PRICE, status: 'Pending', createdAt: 1 };
+  const id = issue(s);
+  await s.sponsor.payFee(payment(s.config, id, { resources: [985, 100, 100], resourceFee: 49_100n }), payer.publicKey(), id);
+  assert.equal(s.server.sent.length, 1);
 });
