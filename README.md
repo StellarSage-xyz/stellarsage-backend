@@ -40,7 +40,7 @@ The escrow contract enforces this: each question can be settled only once, and o
 ### Verify it in 2 minutes
 
 - **Landing page:** [https://stellarsage-xyz.github.io/stellarsage-app/](https://stellarsage-xyz.github.io/stellarsage-app/)
-- **Escrow contract on testnet (v0.1; this backend needs v0.2):** [`CA2I…7PBW` on stellar.expert](https://stellar.expert/explorer/testnet/contract/CA2IFVQOVRHYKB3API5YYAA4OYOUY34WFZ4DZ72KTL7XQ2QIQIJR7PBW)
+- **Escrow contract on testnet (v0.2):** [`CAVC…23IW` on stellar.expert](https://stellar.expert/explorer/testnet/contract/CAVCIOGZD4CXIGLPFDFX33IRYYEMM73OZY4AGV2EB3THJGQCI6X623IW)
 - **A resolved question** (v0.1; 0.25 USDC escrowed, split between the matching workers and the platform): [b60eb3fd…](https://stellar.expert/explorer/testnet/tx/b60eb3fd19393e16a09e58c9455b2ec141e0d949ab4426c3dfdcaf0d4c803a37)
 - **A refunded question** (v0.1; workers disagreed, so the payer got 100% back): [310377…](https://stellar.expert/explorer/testnet/tx/310377138f45a970c3334014778e4dbd84d7ff408e89532af8756a5ab34420ad)
 - **A zero-XLM payment** (v0.1; the asker held no XLM; the platform paid the fee by fee-bump): [4bd23f7c…](https://stellar.expert/explorer/testnet/tx/4bd23f7c6b7dc14b92b0b76eb0e7057113b01456876a87673cfa7e0028fa14d4)
@@ -151,7 +151,7 @@ flowchart LR
 - **payers → contract:** payers sign `submit` themselves, so the backend never holds payer or worker keys.
 - **Shared settings:** the contract ID (`ORACLE_CONTRACT_ID` in the backend) and the USDC asset (code, issuer and asset contract ID) must match across all three repos.
 
-**On testnet:** v0.1 contract, not compatible with this version of the backend: [`CA2IFVQOVRHYKB3API5YYAA4OYOUY34WFZ4DZ72KTL7XQ2QIQIJR7PBW`](https://stellar.expert/explorer/testnet/contract/CA2IFVQOVRHYKB3API5YYAA4OYOUY34WFZ4DZ72KTL7XQ2QIQIJR7PBW) · USDC asset contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` (Circle testnet issuer `GBBD47…FLA5`).
+**On testnet (v0.2):** contract [`CAVCIOGZD4CXIGLPFDFX33IRYYEMM73OZY4AGV2EB3THJGQCI6X623IW`](https://stellar.expert/explorer/testnet/contract/CAVCIOGZD4CXIGLPFDFX33IRYYEMM73OZY4AGV2EB3THJGQCI6X623IW) · USDC asset contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` (Circle testnet issuer `GBBD47…FLA5`).
 
 ### Economics
 
@@ -295,6 +295,7 @@ The server checks all of these at startup and lists everything that is wrong.
 | `SPONSORED_FEES_PER_PAYER` | `50` | Sponsored payments per payer in any 24 hours |
 | `SPONSORED_FEES_PER_CLIENT` | `100` | Sponsored payments per client IP in any 24 hours. Kept in memory, so a restart resets it |
 | `SPONSORED_FEES_DAILY_CAP` | `1000` | Sponsored payments for everybody in any 24 hours |
+| `LOW_BALANCE_XLM` | `100` | Logs `low_balance` when the platform or sponsor account has less than this to spend, without its reserves. Checked at startup and every hour; `0` turns it off |
 | `SETTLEMENT_RETRY_MS` | `3000` | Pause before a failed refund is sent again |
 | `MAX_STREAMS` | `500` | Workers online at one time |
 | `HORIZON_URL`, `SOROBAN_RPC_URL`, `NETWORK_PASSPHRASE` | testnet | Network. The server itself only uses RPC; Horizon is passed on to the web app |
@@ -315,7 +316,7 @@ The server checks all of these at startup and lists everything that is wrong.
 
 ### Logs
 
-One JSON object per line. Alert on `settlement_failed`, `sweep_error` and `request_error`; watch `reconcile_fallback` (Claude unavailable) and `onboarded` (XLM being locked). Tokens, keys, questions and answers are never logged.
+One JSON object per line. Alert on `low_balance` (top up that account), `settlement_failed`, `sweep_error` and `request_error`; watch `reconcile_fallback` (Claude unavailable) and `onboarded` (XLM being locked). Tokens, keys, questions and answers are never logged.
 
 ## Testing
 

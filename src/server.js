@@ -9,6 +9,7 @@ import { createOracle } from './oracle.js';
 import { createAuth } from './auth.js';
 import { createSponsor } from './sponsor.js';
 import { createApp } from './app.js';
+import { createBalanceCheck } from './balance.js';
 
 let config;
 try {
@@ -39,6 +40,9 @@ server.on('error', (e) => { log.error('listen_failed', { error: e.message }); pr
 
 oracle.sweep();
 const sweeper = setInterval(oracle.sweep, config.sweepIntervalMs);
+const checkBalances = createBalanceCheck({ config, chain, log });
+checkBalances();
+setInterval(checkBalances, 3_600_000).unref();
 
 let stopping = false;
 async function shutdown(signal) {
