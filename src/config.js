@@ -109,6 +109,7 @@ export function loadConfig(env) {
     sponsoredFeesDailyCap: num('SPONSORED_FEES_DAILY_CAP', 1_000, { min: 0 }),
     sponsoredFeesPerPayer: num('SPONSORED_FEES_PER_PAYER', 50, { min: 0 }),
     sponsoredFeesPerClient: num('SPONSORED_FEES_PER_CLIENT', 100, { min: 0 }),
+    lowBalanceXlm: num('LOW_BALANCE_XLM', 100, { min: 0 }),
     settlementRetryMs: num('SETTLEMENT_RETRY_MS', 3_000, { min: 0, max: 60_000 }),
     maxStreams: num('MAX_STREAMS', 500, { min: 1 }),
     shutdownTimeoutMs: num('SHUTDOWN_TIMEOUT_MS', 25_000, { min: 0, max: 300_000 }),

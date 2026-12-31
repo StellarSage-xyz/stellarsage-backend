@@ -12,6 +12,7 @@ const SEND_TIMEOUT_MS = 15_000;
 const READ_TIMEOUT_MS = 6_000;
 const READ_ATTEMPTS = 3;
 const TRUSTLINE_AUTHORIZED = 1;
+const BASE_RESERVE = 5_000_000n; // 0.5 XLM
 const QUESTION_NOT_FOUND = /Error\(Contract, #5\)/;
 
 // `sent` is false only when the network certainly never accepted the transaction.
@@ -181,6 +182,19 @@ export function createChain(config, { server, pollMs = 1500, readTimeoutMs = REA
         .filter((s) => s.key.type === 'signerKeyTypeEd25519')
         .map((s) => ({ key: StrKey.encodeEd25519PublicKey(s.key.ed25519.value), weight: s.weight }))];
       return { signers: signers.filter((s) => s.weight > 0), threshold: medium };
+    },
+
+    // XLM the account can spend: its balance without the reserves it has to keep. 0 if it does not exist.
+    async spendableXlm(address) {
+      const accountId = Keypair.fromPublicKey(address).xdrAccountId();
+      const { entries } = await read('getLedgerEntries', xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId })));
+      const account = entries.find((e) => e.val.type === 'account')?.val.value;
+      if (!account) return 0;
+      const v1 = account.ext?.type === 'v1' ? account.ext.value : null;
+      const v2 = v1?.ext?.type === 'v2' ? v1.ext.value : null;
+      const reserves = 2 + account.numSubEntries + (v2?.numSponsoring ?? 0) - (v2?.numSponsored ?? 0);
+      const stroops = BigInt(account.balance) - BigInt(reserves) * BASE_RESERVE - BigInt(v1?.liabilities.selling ?? 0);
+      return stroops > 0n ? Number(stroops) / 1e7 : 0;
     },
 
     accountFor: (address) => read('getAccount', address),

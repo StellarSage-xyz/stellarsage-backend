@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Account, Asset, BASE_FEE, Contract, Keypair, Memo, Operation, SorobanDataBuilder, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { addressArg, createChain, i128Arg, u64Arg } from '../src/chain.js';
 import { CONTRACT, makeService, newKey, PRICE, signXdr, sleep, testConfig } from './helpers/setup.js';
+import { createBalanceCheck } from '../src/balance.js';
 import { fakeRpc } from './helpers/rpc.js';
 
 function setup(over = {}) {
@@ -388,4 +389,26 @@ test('sponsored payment: one client cannot use up the budget of everybody', asyn
   await pay(newKey(), 'b');
   s.advance(86_400_001);
   await pay(newKey(), 'a', 86_400 + 60);
+});
+
+test('low balance: reserves do not count, both accounts are checked, and failures are not alarms', async () => {
+  const s = setup({ lowBalanceXlm: 100, sponsor: newKey() });
+  const seen = [];
+  const log = { error: (event, d) => seen.push([event, d.address, d.spendableXlm]), warn: (event) => seen.push([event]) };
+  const check = createBalanceCheck({ config: s.config, chain: s.chain, log });
+  const [platform, sponsor] = [s.config.platform.publicKey(), s.config.sponsor.publicKey()];
+  const entry = (xlm, sponsoring) => ({ val: { type: 'account', value: {
+    balance: BigInt(xlm) * 10_000_000n, numSubEntries: 1,
+    ext: { type: 'v1', value: { liabilities: { selling: 0n, buying: 0n }, ext: { type: 'v2', value: { numSponsoring: sponsoring, numSponsored: 0 } } } },
+  } } });
+  let replies = [entry(1000, 0), entry(200, 300)]; // 200 XLM, but 151.5 of them are reserves
+  s.server.getLedgerEntries = async () => ({ entries: [replies.shift()] });
+  await check();
+  assert.deepEqual(seen.splice(0), [['low_balance', sponsor, 48.5]]);
+  replies = [entry(50, 0), entry(1000, 0)];
+  await check();
+  assert.deepEqual(seen.splice(0), [['low_balance', platform, 48.5]]);
+  s.server.getLedgerEntries = async () => { throw new Error('rpc down'); };
+  await check();
+  assert.deepEqual(seen, [['balance_check_failed'], ['balance_check_failed']]);
 });
